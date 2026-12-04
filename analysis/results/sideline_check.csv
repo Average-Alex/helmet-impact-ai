@@ -1,0 +1,5 @@
+method,threshold_g,correct_pct,caught_hard_hits_pct (sensitivity),correctly_cleared_pct (specificity),false_alarms,missed_hard_hits
+Raw external reading,10.0,76.4,97.9,58.6,24,1
+Linear (peak only),10.0,75.5,54.2,93.1,4,22
+Ridge regression,10.0,87.7,83.3,91.4,5,8
+Random forest,10.0,86.8,85.4,87.9,7,7

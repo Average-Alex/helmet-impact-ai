@@ -1,0 +1,8 @@
+target,model,drops,R2_mean,R2_sd,RMSE_mean,RMSE_sd,R2_unseen_zone
+int_peak_g,Raw external reading,106,-2.933,0.0,6.717,0.0,-2.933
+int_peak_g,Linear (peak only),106,0.407,0.152,2.522,0.397,0.387
+int_peak_g,Ridge regression,106,0.614,0.144,2.004,0.401,0.501
+int_peak_g,Random forest,106,0.634,0.155,1.945,0.44,0.579
+int_rot_peak_dps,Linear (peak only),112,0.612,0.14,55.774,11.219,0.563
+int_rot_peak_dps,Ridge regression,112,0.738,0.108,45.457,8.975,0.664
+int_rot_peak_dps,Random forest,112,0.713,0.104,48.03,10.216,0.481
