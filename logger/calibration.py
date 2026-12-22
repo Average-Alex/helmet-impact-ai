@@ -11,13 +11,11 @@ From those 6 still readings we work out, for EACH sensor:
   2. Offset   - how far each axis reads from true zero (a "zero error").
   3. Gain     - how far each axis's +1 g / -1 g readings are from exactly 2 g apart
                 (a "scale error").
-and for the internal gyroscope:
-  4. Gyro bias - what it reads when not rotating at all (should be 0 deg/s).
 
 Helmet directions use a right-handed frame:
-  fwd  = towards the face          roll  = rotation about fwd  (positive: right side drops)
-  left = towards the left ear      pitch = rotation about left (positive: nose drops)
-  up   = towards the crown         yaw   = rotation about up   (positive: nose turns left)
+  fwd  = towards the face
+  left = towards the left ear
+  up   = towards the crown
 """
 
 import datetime
@@ -65,15 +63,13 @@ def summarize_pose(ext, intd):
     def block_means(values, size=50):
         return [mean(values[n:n + size]) for n in range(0, len(values) - size + 1, size)]
 
-    gyro_spread = max(std(block_means([v[k] for v in i])) for k in range(3, 6))
-    if std(block_means(ext_mag)) > 0.02 or std(block_means(int_mag)) > 0.02 or gyro_spread > 2:
+    if std(block_means(ext_mag)) > 0.02 or std(block_means(int_mag)) > 0.02:
         return None, "The helmet moved. Prop it up so it can't wobble, then try again."
     if not (0.85 < mean(ext_mag) < 1.15 and 0.85 < mean(int_mag) < 1.15):
         return None, "Readings don't look like 1 g of gravity. Is the helmet sitting still on something solid?"
     means = {
         "ext": [mean([v[k] for v in e]) for k in range(3)],
         "int": [mean([v[k] for v in i]) for k in range(3)],
-        "gyro": [mean([v[k] for v in i]) for k in range(3, 6)],
     }
     return means, None
 
@@ -132,7 +128,6 @@ def solve_sensor(pose_means, sensor):
 def solve(pose_means):
     ext = solve_sensor(pose_means, "ext")
     intl = solve_sensor(pose_means, "int")
-    intl["gyro_bias"] = [mean([pm["gyro"][k] for pm in pose_means.values()]) for k in range(3)]
     return {
         "created": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "ext": ext,
@@ -144,12 +139,10 @@ def solve(pose_means):
 def describe(cal):
     """Human-readable lines, e.g. '+X points forward, -Y points left, +Z points up'."""
     lines = []
-    for sensor, name in [("ext", "External KX134"), ("int", "Internal LSM6DSO")]:
+    for sensor, name in [("ext", "Outside (shell)"), ("int", "Inside (head)")]:
         c = cal[sensor]
         axes = ", ".join(f"{c['axis_map'][h]} points {HELMET_WORDS[h]}" for h in HELMET_AXES)
         lines.append(f"{name:17s} {axes}   (alignment {min(c['alignment_pct']):.0f}%)")
-    b = cal["int"]["gyro_bias"]
-    lines.append(f"{'Gyro bias':17s} {b[0]:+.2f}, {b[1]:+.2f}, {b[2]:+.2f} deg/s (now subtracted)")
     return lines
 
 
@@ -158,11 +151,6 @@ def accel_to_helmet(raw, c):
     """Raw sensor (x, y, z) in g -> corrected (fwd, left, up) in g."""
     return tuple(c["sign"][k] * (raw[i] - c["offset"][i]) * c["gain"][i]
                  for k, i in enumerate(c["index"]))
-
-
-def gyro_to_helmet(raw, c):
-    """Raw gyro (x, y, z) in deg/s -> (roll, pitch, yaw) in deg/s with bias removed."""
-    return tuple(c["sign"][k] * (raw[i] - c["gyro_bias"][i]) for k, i in enumerate(c["index"]))
 
 
 # ---------------- saving / loading ----------------

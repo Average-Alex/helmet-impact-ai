@@ -3,7 +3,12 @@ Helmet Impact Logger
 ====================
 Records one drop at a time from the receiver ESP32 and saves it with a clear name.
 
-    python logger/helmet_logger.py                # finds the receiver automatically
+    python helmet.py                              # the main menu - easiest way in
+    python logger/helmet_logger.py                # straight to recording drops
+    python logger/helmet_logger.py --check        # live sensor readings, no recording
+    python logger/helmet_logger.py --calibrate    # calibration only
+    python logger/helmet_logger.py --progress     # how many drops so far (no boards needed)
+    python logger/helmet_logger.py --target 30    # aim for 30 good drops per height and zone
     python logger/helmet_logger.py --trigger 5    # needs a harder hit (in g) to count as an impact
     python logger/helmet_logger.py --port COM7    # pick the port yourself
 
@@ -11,13 +16,14 @@ Recording is automatic: press Enter to ARM, take your time, drop. The logger wai
 impact and keeps 0.5 s before it and 1.5 s after it.
 
 Where things are saved (inside the project folder):
-    data/drops/20cm_front_trial01.csv    <- every sample from one drop (calibrated, helmet directions)
-    data/drop_log.csv                     <- one line per drop: setup, peaks, warnings, notes
-    data/calibrations/cal_<date>.json     <- each calibration (which one a drop used is in the log)
+    data/64g/drops/20cm_front_trial01.csv <- every sample from one drop (calibrated, helmet directions)
+    data/64g/drop_log.csv                 <- one line per drop: setup, peaks, warnings, notes
+    data/64g/calibrations/cal_<date>.json <- each calibration (which one a drop used is in the log)
+The first 115 drops, made with the old 16 g inside sensor, are untouched in data/.
 
 Columns in a drop file (all calibrated, in HELMET directions, not sensor directions):
+    ext = outside sensor (shell), int = inside sensor (head)
     fwd = towards the face, left = towards the left ear, up = towards the crown
-    roll = rotation about fwd, pitch = rotation about left, yaw = rotation about up
 """
 
 import argparse
@@ -58,16 +64,35 @@ def key_pressed():
         return True
     return False
 
+
+def read_key():
+    """The key being pressed right now (lower case), or "" if none."""
+    return msvcrt.getwch().lower() if msvcrt and msvcrt.kbhit() else ""
+
+
+def beep(*notes):
+    """Play (pitch, milliseconds) notes, so you can drop without looking at the screen."""
+    try:
+        import winsound
+        for pitch, ms in notes:
+            winsound.Beep(pitch, ms)
+    except (ImportError, RuntimeError):
+        print("\a", end="", flush=True)
+
+
 BAUD = 115200
 ESPRESSIF_USB_VID = 0x303A
 
-# Sensor ranges (what the firmware sets) and when to warn about clipping.
-EXT_RANGE_G = 64.0       # KX134
-INT_RANGE_G = 16.0       # LSM6DSO accelerometer
-GYRO_RANGE_DPS = 2000.0  # LSM6DSO gyroscope
-WARN_FRACTION = 0.97     # warn at 97% of the range: 62.1 g, 15.5 g, 1940 deg/s
+# Both sensors are KX134s set to +/-64 g by the firmware.
+RANGE_G = 64.0
+WARN_FRACTION = 0.97     # warn at 97% of the range: 62.1 g
 
 ZONES = ["front", "left", "right", "rear", "top"]
+TARGET_PER_COMBO = 15    # good drops wanted for each height + zone (or use --target)
+MAX_IMPACT_GAP_MS = 5    # more missing data than this at the impact = bad drop (training skips it)
+# Hands-free mode: readings vary by up to 0.62 g while the helmet is held ready (first 115 drops).
+STILL_SPREAD_G = 0.7     # varies less than this = held still
+MOVED_G = 0.25           # average reading shifts more than this = picked up or turned
 CAL_SECONDS = 2.0        # how long each calibration position is recorded
 PRE_IMPACT_MS = 500      # kept from before the impact
 POST_IMPACT_MS = 1500    # kept from after the impact
@@ -75,7 +100,7 @@ IMPACT_CHECK_BEFORE_MS = 30   # no data may be missing from 30 ms before the tri
 IMPACT_CHECK_AFTER_MS = 50    # ...to 50 ms after it
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_DIR / "data"
+DATA_DIR = PROJECT_DIR / "data" / "64g"
 DROPS_DIR = DATA_DIR / "drops"
 CAL_DIR = DATA_DIR / "calibrations"
 LOG_FILE = DATA_DIR / "drop_log.csv"
@@ -84,18 +109,18 @@ DROP_COLUMNS = [
     "timestamp_ms",
     "ext_fwd_g", "ext_left_g", "ext_up_g", "ext_mag_g",
     "int_fwd_g", "int_left_g", "int_up_g", "int_mag_g",
-    "int_roll_dps", "int_pitch_dps", "int_yaw_dps", "int_gyro_dps",
 ]
 LOG_COLUMNS = [
     "file", "saved_at", "height_cm", "zone", "trial", "surface", "tilt_deg",
-    "ext_peak_g", "int_peak_g", "int_gyro_peak_dps",
-    "ext_max_axis_g", "int_max_axis_g", "gyro_max_axis_dps",
-    "ext_clipped", "int_clipped", "gyro_clipped",
+    "ext_peak_g", "int_peak_g",
+    "ext_max_axis_g", "int_max_axis_g", "ext_clipped", "int_clipped",
     "ext_missing_pct", "int_missing_pct", "impact_gap_ms", "calibration", "note",
 ]
 
-os.system("")  # turns on colours in the Windows terminal
-RED, YELLOW, GREEN, BOLD, RESET = "\033[91m", "\033[93m", "\033[92m", "\033[1m", "\033[0m"
+if os.name == "nt":
+    os.system("")  # turns on colours in the Windows terminal
+RED, YELLOW, GREEN, BOLD, DIM, RESET = (
+    "\033[91m", "\033[93m", "\033[92m", "\033[1m", "\033[2m", "\033[0m")
 
 
 # --------------------------------------------------------------------------
@@ -143,10 +168,11 @@ class ReceiverLink:
         self.recording = False
         self.clip_warnings = True
         self.ext = {}   # ms -> raw (x, y, z) in g, sensor axes
-        self.int = {}   # ms -> raw (x, y, z, gx, gy, gz), sensor axes
+        self.int = {}   # same, for the inside sensor
         self.warned = set()
         self.status = None
         self.status_time = 0.0
+        self.conflict = (0, 0)   # 1 = two boards both claim to be (outside, inside)
         self.alive = True
         # Impact-triggered recording
         self.armed = False
@@ -176,40 +202,30 @@ class ReceiverLink:
     def _handle(self, line):
         parts = line.split(",")
         try:
-            if parts[0] == "E" and len(parts) == 5:
+            if parts[0] in ("E", "I") and len(parts) == 5:
                 if self.recording or self.armed:
+                    outside = parts[0] == "E"
                     ms = int(parts[1])
-                    x, y, z = map(float, parts[2:5])
+                    v = tuple(map(float, parts[2:5]))
                     if self.recording:
-                        self.ext[ms] = (x, y, z)
+                        (self.ext if outside else self.int)[ms] = v
                     if self.armed:
-                        self._buffer(self.ext_buf, ms, (x, y, z))
-                    self._clip_check("ext", max(abs(x), abs(y), abs(z)), EXT_RANGE_G, "g",
-                                     "EXTERNAL sensor (KX134)")
-            elif parts[0] == "I" and len(parts) == 8:
-                if self.recording or self.armed:
-                    ms = int(parts[1])
-                    v = tuple(map(float, parts[2:8]))
-                    if self.recording:
-                        self.int[ms] = v
-                    if self.armed:
-                        self._buffer(self.int_buf, ms, v)
-                    self._clip_check("int", max(abs(a) for a in v[:3]), INT_RANGE_G, "g",
-                                     "INTERNAL sensor (LSM6DSO)")
-                    self._clip_check("gyro", max(abs(a) for a in v[3:]), GYRO_RANGE_DPS, "deg/s",
-                                     "GYROSCOPE")
+                        self._buffer(self.ext_buf if outside else self.int_buf, ms, v)
+                    self._clip_check("OUTSIDE" if outside else "INSIDE", max(abs(a) for a in v))
+            elif parts[0] == "#CONFLICT" and len(parts) == 3:
+                self.conflict = (int(parts[1]), int(parts[2]))
             elif parts[0] == "#STATUS" and len(parts) == 6:
                 self.status = tuple(int(p) for p in parts[1:])
                 self.status_time = time.time()
         except ValueError:
             pass  # a half-received line; skip it
 
-    def _clip_check(self, key, value, limit, unit, name):
+    def _clip_check(self, name, value):
         """Real-time warning the moment a reading reaches the top of the sensor's range."""
-        if self.clip_warnings and value >= WARN_FRACTION * limit and key not in self.warned:
-            self.warned.add(key)
-            print(f"{RED}{BOLD}  !! CLIPPING: {name} hit {value:.1f} {unit} "
-                  f"(max {limit:g}). The real peak was probably higher.{RESET}")
+        if self.clip_warnings and value >= WARN_FRACTION * RANGE_G and name not in self.warned:
+            self.warned.add(name)
+            print(f"{RED}{BOLD}  !! CLIPPING: {name} sensor hit {value:.1f} g "
+                  f"(max {RANGE_G:g}). The real peak was probably higher.{RESET}")
 
     def start_recording(self):
         with self.lock:
@@ -270,24 +286,33 @@ class ReceiverLink:
             intd = {ms: v for ms, v in self.int_buf if lo <= ms <= hi}
         return ext, intd
 
-    def status_text(self):
+    def problem(self):
+        """What is stopping a recording right now, or None if everything is ready."""
         if not self.alive:
-            return f"{RED}Receiver disconnected{RESET}"
+            return "Receiver disconnected. Check its USB cable, then restart."
         if self.status is None or time.time() - self.status_time > 3:
-            return f"{RED}Receiver not responding{RESET}"
-        ext_hz, int_hz = self.status[0], self.status[1]
+            return "Receiver not responding. Unplug it, plug it back in, then restart."
+        for name, conflict in zip(("OUTSIDE", "INSIDE"), self.conflict):
+            if conflict:
+                return (f"Both sensor boards have the {name} program. "
+                        f"Upload the other program to one of them (python helmet.py, option 6).")
+        missing = [name for name, hz in zip(("OUTSIDE", "INSIDE"), self.status) if hz == 0]
+        if missing:
+            return f"No data from the {' and '.join(missing)} sensor. Check its power and wiring."
+        return None
 
-        def one(name, hz):
-            return f"{GREEN}{name}: OK ({hz}/s){RESET}" if hz > 0 else f"{RED}{name}: NO DATA{RESET}"
-
-        return one("External KX134", ext_hz) + "   " + one("Internal LSM6DSO", int_hz)
+    def status_text(self):
+        problem = self.problem()
+        if problem:
+            return f"{RED}NOT READY: {problem}{RESET}"
+        return f"{GREEN}READY{RESET}   outside {self.status[0]}/s   inside {self.status[1]}/s"
 
 
 # --------------------------------------------------------------------------
 # Calibration
 # --------------------------------------------------------------------------
 def run_calibration(rx):
-    print(f"\n{BOLD}Calibration (about 1 minute){RESET}")
+    heading("Calibration (about 1 minute)")
     print("  Mount both sensors in the helmet exactly as they'll be for the drops.")
     print("  You'll put the helmet in 6 positions. In each one, prop it up so it can't")
     print("  wobble (a box or rolled towel helps), let go, then press Enter.")
@@ -363,42 +388,29 @@ def build_drop(ext_raw, int_raw, cal):
     t0 = all_ms[0]
 
     # Clipping is judged on the raw sensor axes - that's where the sensor's limit is.
-    def axis_max(data, sl):
-        return max((max(abs(a) for a in v[sl]) for v in data.values()), default=0.0)
+    def axis_max(data):
+        return max((max(abs(a) for a in v) for v in data.values()), default=0.0)
 
-    ext_axis = axis_max(ext_raw, slice(0, 3))
-    int_axis = axis_max(int_raw, slice(0, 3))
-    gyro_axis = axis_max(int_raw, slice(3, 6))
-    ext_clipped = ext_axis >= WARN_FRACTION * EXT_RANGE_G
-    int_clipped = int_axis >= WARN_FRACTION * INT_RANGE_G
-    gyro_clipped = gyro_axis >= WARN_FRACTION * GYRO_RANGE_DPS
+    ext_axis, int_axis = axis_max(ext_raw), axis_max(int_raw)
 
     ext = {ms: calibration.accel_to_helmet(v, cal["ext"]) for ms, v in ext_raw.items()}
-    intd = {ms: calibration.accel_to_helmet(v[:3], cal["int"]) + calibration.gyro_to_helmet(v[3:], cal["int"])
-            for ms, v in int_raw.items()}
+    intd = {ms: calibration.accel_to_helmet(v, cal["int"]) for ms, v in int_raw.items()}
 
     rows = []
     for ms in all_ms:
         row = [ms - t0]
-        e = ext.get(ms)
-        row += [*(round(a, 3) for a in e), round(magnitude(e), 3)] if e else [""] * 4
-        i = intd.get(ms)
-        if i:
-            row += [*(round(a, 3) for a in i[:3]), round(magnitude(i[:3]), 3),
-                    *(round(a, 1) for a in i[3:]), round(magnitude(i[3:]), 1)]
-        else:
-            row += [""] * 8
+        for v in (ext.get(ms), intd.get(ms)):
+            row += [*(round(a, 3) for a in v), round(magnitude(v), 3)] if v else [""] * 4
         rows.append(row)
 
-    def peak(data, pick):
+    def peak(data):
         if not data:
             return 0.0, 0
-        ms = max(data, key=lambda k: pick(data[k]))
-        return pick(data[ms]), ms - t0
+        ms = max(data, key=lambda k: magnitude(data[k]))
+        return magnitude(data[ms]), ms - t0
 
-    ext_peak, ext_peak_t = peak(ext, magnitude)
-    int_peak, int_peak_t = peak(intd, lambda v: magnitude(v[:3]))
-    gyro_peak, _ = peak(intd, lambda v: magnitude(v[3:]))
+    ext_peak, ext_peak_t = peak(ext)
+    int_peak, int_peak_t = peak(intd)
     span = all_ms[-1] - all_ms[0] + 1
 
     stats = {
@@ -406,13 +418,10 @@ def build_drop(ext_raw, int_raw, cal):
         "ext_peak_t": ext_peak_t,
         "int_peak_g": round(int_peak, 2),
         "int_peak_t": int_peak_t,
-        "int_gyro_peak_dps": round(gyro_peak, 1),
         "ext_max_axis_g": round(ext_axis, 2),
         "int_max_axis_g": round(int_axis, 2),
-        "gyro_max_axis_dps": round(gyro_axis, 1),
-        "ext_clipped": ext_clipped,
-        "int_clipped": int_clipped,
-        "gyro_clipped": gyro_clipped,
+        "ext_clipped": ext_axis >= WARN_FRACTION * RANGE_G,
+        "int_clipped": int_axis >= WARN_FRACTION * RANGE_G,
         "ext_missing_pct": round(100 * (1 - len(ext_raw) / span), 1),
         "int_missing_pct": round(100 * (1 - len(int_raw) / span), 1),
         "impact_gap_ms": impact_gap_ms(ext_raw, int_raw, t0),
@@ -431,37 +440,72 @@ def impact_gap_ms(ext_raw, int_raw, t0):
     return missing
 
 
+def drop_problems(stats):
+    """Why the training script would skip this drop. Empty list = good drop."""
+    problems = [f"{name} sensor clipped (went past {RANGE_G:g} g)"
+                for key, name in [("ext_clipped", "outside"), ("int_clipped", "inside")] if stats[key]]
+    if stats["impact_gap_ms"] > MAX_IMPACT_GAP_MS:
+        problems.append(f"{stats['impact_gap_ms']} ms of data missing right at the impact")
+    return problems
+
+
 def print_summary(stats):
-    print(f"\n{BOLD}  Result{RESET}")
-    print(f"    External (KX134) peak:      {stats['ext_peak_g']:7.2f} g      at {stats['ext_peak_t']} ms")
-    print(f"    Internal (LSM6DSO) peak:    {stats['int_peak_g']:7.2f} g      at {stats['int_peak_t']} ms")
-    print(f"    Internal rotation peak:     {stats['int_gyro_peak_dps']:7.1f} deg/s")
-
-    def headroom(value, limit, unit):
-        pct = 100 * value / limit
+    problems = drop_problems(stats)
+    if problems:
+        print(f"\n  {RED}{BOLD}BAD DROP - redo it{RESET}{RED}  ({'; '.join(problems)}){RESET}")
+    else:
+        print(f"\n  {GREEN}{BOLD}GOOD DROP{RESET}")
+    for name, p in [("Outside (shell)", "ext"), ("Inside (head)", "int")]:
+        pct = 100 * stats[f"{p}_max_axis_g"] / RANGE_G
         colour = RED if pct >= 97 else YELLOW if pct >= 80 else GREEN
-        return f"{colour}{value:7.2f} {unit} of {limit:g} ({pct:.0f}% of limit){RESET}"
-
-    print("    Biggest single axis (this is what clips):")
-    print(f"      External KX134:   {headroom(stats['ext_max_axis_g'], EXT_RANGE_G, 'g')}")
-    print(f"      Internal LSM6DSO: {headroom(stats['int_max_axis_g'], INT_RANGE_G, 'g')}")
-    print(f"      Gyroscope:        {headroom(stats['gyro_max_axis_dps'], GYRO_RANGE_DPS, 'deg/s')}")
-    print(f"    Data received:  external {100 - stats['ext_missing_pct']:.1f}%   "
-          f"internal {100 - stats['int_missing_pct']:.1f}%")
-    for key, name in [("ext_clipped", "External"), ("int_clipped", "Internal"), ("gyro_clipped", "Gyroscope")]:
-        if stats[key]:
-            print(f"    {RED}!! {name} sensor clipped - its peak is a minimum, not the true value.{RESET}")
-    if stats["impact_gap_ms"] > 0:
-        print(f"    {RED}!! {stats['impact_gap_ms']} ms of data missing right at the impact - the real peak "
-              f"may be hidden. Throw this drop away (n) and redo it.{RESET}")
-    for key, name in [("ext_missing_pct", "External"), ("int_missing_pct", "Internal")]:
-        if stats[key] > 5:
-            print(f"    {YELLOW}!  {name} sensor missed {stats[key]}% of samples. "
-                  f"Check its battery/USB and distance.{RESET}")
+        print(f"    {name:16s} peak {BOLD}{stats[f'{p}_peak_g']:6.2f} g{RESET}   "
+              f"{colour}{pct:3.0f}% of sensor limit{RESET}   "
+              f"data received {100 - stats[f'{p}_missing_pct']:.1f}%")
+        if stats[f"{p}_missing_pct"] > 5:
+            print(f"    {YELLOW}! Missing a lot of samples - check that board's battery and distance.{RESET}")
 
 
 def file_name(height, zone, trial):
     return f"{height}cm_{zone}_trial{trial:02d}.csv"
+
+
+def read_log():
+    if not LOG_FILE.exists():
+        return []
+    with open(LOG_FILE, newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def count_good(log):
+    """{(height, zone): number of drops the training script can use}"""
+    counts = {}
+    for r in log:
+        good = (r["ext_clipped"] == "no" and r["int_clipped"] == "no"
+                and float(r["impact_gap_ms"]) <= MAX_IMPACT_GAP_MS)
+        key = (int(r["height_cm"]), r["zone"])
+        counts[key] = counts.get(key, 0) + good
+    return counts
+
+
+def print_progress(target, current=None):
+    """Table of good drops: one row per height, one column per zone."""
+    log = read_log()
+    counts = count_good(log)
+    heights = sorted({h for h, _ in counts} | ({current[0]} if current else set()))
+    heading("Progress (good drops)")
+    if not heights:
+        print("  No drops recorded yet.")
+        return
+    print("  " + " " * 8 + "".join(f"{z:>9s}" for z in ZONES))
+    for h in heights:
+        row = f"  {f'{h} cm':8s}"
+        for z in ZONES:
+            n = counts.get((h, z), 0)
+            colour = GREEN if n >= target else YELLOW if n else DIM
+            row += f"{colour}{BOLD if current == (h, z) else ''}{f'{n}/{target}':>9s}{RESET}"
+        print(row)
+    good = sum(counts.values())
+    print(f"  {good} good drops, {len(log) - good} bad ones (bad ones are skipped in training)")
 
 
 def next_trial(height, zone):
@@ -479,27 +523,48 @@ def save_drop(rows, stats, setup, trial, cal_path, note):
         w.writerow(DROP_COLUMNS)
         w.writerows(rows)
 
-    new_log = not LOG_FILE.exists()
-    with open(LOG_FILE, "a", newline="") as f:
-        w = csv.writer(f)
-        if new_log:
-            w.writerow(LOG_COLUMNS)
-        w.writerow([
-            name, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            setup["height"], setup["zone"], trial, setup["surface"], setup["tilt"],
-            stats["ext_peak_g"], stats["int_peak_g"], stats["int_gyro_peak_dps"],
-            stats["ext_max_axis_g"], stats["int_max_axis_g"], stats["gyro_max_axis_dps"],
-            "YES" if stats["ext_clipped"] else "no",
-            "YES" if stats["int_clipped"] else "no",
-            "YES" if stats["gyro_clipped"] else "no",
-            stats["ext_missing_pct"], stats["int_missing_pct"], stats["impact_gap_ms"], cal_path.name, note,
-        ])
+    row = [
+        name, datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        setup["height"], setup["zone"], trial, setup["surface"], setup["tilt"],
+        stats["ext_peak_g"], stats["int_peak_g"], stats["ext_max_axis_g"], stats["int_max_axis_g"],
+        "YES" if stats["ext_clipped"] else "no", "YES" if stats["int_clipped"] else "no",
+        stats["ext_missing_pct"], stats["int_missing_pct"], stats["impact_gap_ms"], cal_path.name, note,
+    ]
+    while True:
+        try:
+            new_log = not LOG_FILE.exists()
+            with open(LOG_FILE, "a", newline="") as f:
+                w = csv.writer(f)
+                if new_log:
+                    w.writerow(LOG_COLUMNS)
+                w.writerow(row)
+            break
+        except PermissionError:   # Excel locks the file while it is open
+            input(f"  {RED}Can't write {LOG_FILE.name} - is it open in Excel? "
+                  f"Close it, then press Enter...{RESET}")
     return name
+
+
+def delete_drop(name):
+    """Remove the newest drop (its file and its log line). Returns False if that isn't possible."""
+    lines = LOG_FILE.read_bytes().splitlines(keepends=True)
+    if not lines[-1].startswith(name.encode() + b","):
+        return False
+    try:
+        LOG_FILE.write_bytes(b"".join(lines[:-1]))
+    except PermissionError:
+        return False
+    (DROPS_DIR / name).unlink()
+    return True
 
 
 # --------------------------------------------------------------------------
 # Questions for the user
 # --------------------------------------------------------------------------
+def heading(text):
+    print(f"\n{BOLD}--- {text} {'-' * max(3, 60 - len(text))}{RESET}")
+
+
 def ask_height(current=None):
     hint = f" [Enter = keep {current}]" if current else ""
     while True:
@@ -548,95 +613,305 @@ def ask_tilt(current=None):
 
 
 # --------------------------------------------------------------------------
+# Screens
+# --------------------------------------------------------------------------
+def check_sensors(rx):
+    """Live readings, so you can see both sensors work and which one is which."""
+    heading("Sensor check")
+    print("  Sitting still, both should read about 1 g.")
+    print(f"  {BOLD}Tap the SHELL:{RESET} the OUTSIDE peak should jump the most. If INSIDE jumps instead,")
+    print("  the two boards are swapped - upload the programs again (python helmet.py, option 6).")
+    print(f"  {DIM}Press any key to stop.{RESET}\n" if msvcrt else f"  {DIM}Press Ctrl+C to stop.{RESET}\n")
+    rx.clip_warnings = False
+    flush_keys()
+    try:
+        while rx.alive and not key_pressed():
+            ext, intd = rx.capture(0.5)
+            text = "   "
+            for name, data in [("OUTSIDE", ext), ("INSIDE", intd)]:
+                mags = [magnitude(v) for v in data.values()]
+                text += (f"{name}: now {mags[-1]:5.2f} g, peak {max(mags):5.1f} g      " if mags
+                         else f"{RED}{name}: NO DATA{RESET}      ")
+            print("\r\033[K" + text, end="", flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rx.clip_warnings = True
+    print(f"\n  {rx.status_text()}")
+
+
+def ask_setup():
+    """Offer to carry on from the last saved drop, so nothing needs retyping."""
+    log = read_log()
+    if log:
+        r = log[-1]
+        tilt = float(r["tilt_deg"])
+        last = {"height": int(r["height_cm"]), "zone": r["zone"], "surface": r["surface"],
+                "tilt": int(tilt) if tilt.is_integer() else tilt}
+        heading("Drop setup")
+        print(f"  Last time: {last['height']} cm, {last['zone']}, {last['surface']}, tilt {last['tilt']} deg")
+        if input("  Enter = carry on with that   n = new setup\n> ").strip().lower() != "n":
+            return last
+    else:
+        heading("Drop setup")
+    print("  Keep surface and tilt the SAME for every trial in a zone.")
+    return {"height": ask_height(), "zone": ask_zone(), "surface": ask_surface(), "tilt": ask_tilt()}
+
+
+def next_zone(setup, target):
+    """The next zone at this height that still needs drops, or None if the height is finished."""
+    counts = count_good(read_log())
+    start = ZONES.index(setup["zone"])
+    for z in ZONES[start + 1:] + ZONES[:start]:
+        if counts.get((setup["height"], z), 0) < target:
+            return z
+    return None
+
+
+def record_one(rx, setup, trial, cal, cal_path, args):
+    """Arm, wait for the hit, show the result, save it. Returns True if a drop was saved."""
+    problem = rx.problem()
+    if problem:
+        print(f"  {RED}Can't record yet: {problem}{RESET}")
+        return False
+    flush_keys()
+    rx.arm(args.trigger)
+    print(f"\n  {GREEN}{BOLD}ARMED - drop when ready.{RESET}  (any key = cancel)")
+    try:
+        result = rx.wait_for_impact(args.timeout, cancel_check=key_pressed)
+    except KeyboardInterrupt:
+        result = "cancelled"
+    if result == "cancelled":
+        rx.disarm()
+        print(f"  {YELLOW}Cancelled.{RESET}")
+        return False
+    if result is None:
+        print(f"  {YELLOW}No impact detected after {args.timeout:g} s - cancelled.{RESET}")
+        return False
+    rows, stats = build_drop(*result, cal)
+    if not rows:
+        print(f"  {RED}No data arrived. Are both sensor boards powered on?{RESET}")
+        return False
+    print_summary(stats)
+
+    flush_keys()
+    answer = input("\n  Enter = save   n = throw away   (or type a note to save with it)\n> ").strip()
+    if answer.lower() == "n":
+        print(f"  {YELLOW}Thrown away. Trial {trial} will be repeated.{RESET}")
+        return False
+    name = save_drop(rows, stats, setup, trial, cal_path, answer)
+    print(f"  {GREEN}Saved {name}{RESET}")
+    return True
+
+
+def wait_until_held(rx, need_move, on_key):
+    """Wait until the helmet has been picked up (if need_move) and is then held still, so that
+    handling it isn't mistaken for a hit. Returns False if on_key() says to stop."""
+    rest, moved, still = None, not need_move, 0
+    rx.clip_warnings = False
+    try:
+        while rx.alive:
+            ext, intd = rx.capture(0.25)
+            if on_key():
+                return False
+            if rx.problem():
+                return True   # the caller reports it
+            if len(ext) < 50 or len(intd) < 50:
+                still = 0
+                continue
+            spread = max(max(m) - min(m) for m in ([magnitude(v) for v in d.values()] for d in (ext, intd)))
+            if spread > STILL_SPREAD_G:
+                moved, still = True, 0
+                continue
+            now = [calibration.mean([v[k] for v in d.values()]) for d in (ext, intd) for k in range(3)]
+            if rest is None:
+                rest = now
+            if max(abs(a - b) for a, b in zip(now, rest)) > MOVED_G:
+                moved = True
+            still += 1
+            if moved and still >= 3:
+                return True
+    finally:
+        rx.clip_warnings = True
+    return False
+
+
+def record_hands_free(rx, setup, cal, cal_path, args):
+    """Drop after drop with no key presses: beep = ready, good drops save themselves."""
+    combo = (setup["height"], setup["zone"])
+    start_good = count_good(read_log()).get(combo, 0)
+    saved = []   # drops saved in this run, so u can undo them
+
+    def on_key():
+        """True = stop. u = delete the last drop and keep going."""
+        key = read_key()
+        if key == "u":
+            if saved and delete_drop(saved[-1]):
+                print(f"  {YELLOW}Deleted {saved.pop()}.{RESET}")
+            else:
+                print(f"  {YELLOW}Nothing deleted (no drop to undo, or the log is open in Excel).{RESET}")
+            return False
+        return bool(key)
+
+    heading(f"HANDS-FREE: {setup['height']} cm | {setup['zone'].upper()}")
+    print("  1. Hold the helmet still at the drop height until you hear the HIGH BEEP.")
+    print("  2. Drop it. Two rising beeps = saved. One low beep = bad drop, not saved.")
+    print("  3. Pick it up and do it again.")
+    print(f"  {BOLD}u = delete the last drop   any other key = stop{RESET}" if msvcrt
+          else f"  {BOLD}Ctrl+C = stop{RESET}")
+    flush_keys()
+    need_move = False
+    try:
+        while rx.alive:
+            print(f"\n  {DIM}Hold it still at the drop height...{RESET}")
+            if not wait_until_held(rx, need_move, on_key):
+                break
+            problem = rx.problem()
+            if problem:
+                beep((300, 600))
+                print(f"  {RED}Stopped: {problem}{RESET}")
+                break
+            rx.arm(args.trigger)
+            time.sleep(PRE_IMPACT_MS / 1000 + 0.1)   # fill the before-impact part first
+            if rx.trigger_ms is not None:            # bumped before the beep
+                rx.disarm()
+                continue
+            beep((1500, 200))
+            print(f"  {GREEN}{BOLD}DROP!{RESET}")
+            result = rx.wait_for_impact(args.timeout, cancel_check=on_key)
+            if result == "cancelled":
+                break
+            if result is None:
+                need_move = False
+                continue
+            need_move = True
+            rows, stats = build_drop(*result, cal)
+            print_summary(stats)
+            if drop_problems(stats):
+                beep((300, 500))
+                print(f"  {YELLOW}Not saved.{RESET}")
+                continue
+            saved.append(save_drop(rows, stats, setup, next_trial(*combo), cal_path, ""))
+            good = count_good(read_log()).get(combo, 0)
+            beep((1000, 100), (1500, 100))
+            print(f"  {GREEN}Saved {saved[-1]}{RESET}   {BOLD}{good}/{args.target}{RESET}")
+            if start_good < args.target <= good:
+                beep((1000, 150), (1300, 150), (1600, 400))
+                print(f"\n  {GREEN}{BOLD}{setup['zone'].upper()} at {setup['height']} cm is done!{RESET}"
+                      "  Press n for the next zone, then a to carry on.")
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        rx.disarm()
+        rx.stop_recording()
+    print(f"\n  Hands-free stopped. {len(saved)} drops saved.")
+
+
+def record_drops(rx, args):
+    cal, cal_path = choose_calibration(rx)
+    setup = ask_setup()
+    print_progress(args.target, (setup["height"], setup["zone"]))
+
+    while rx.alive:
+        trial = next_trial(setup["height"], setup["zone"])
+        good = count_good(read_log()).get((setup["height"], setup["zone"]), 0)
+        filled = min(20, 20 * good // args.target)
+        flush_keys()
+        heading(f"{setup['height']} cm | {setup['zone'].upper()} | trial {trial}")
+        print(f"  {rx.status_text()}")
+        print(f"  Good drops [{GREEN}{'#' * filled}{RESET}{'.' * (20 - filled)}] {good}/{args.target}"
+              f"     {DIM}{setup['surface']}, tilt {setup['tilt']} deg{RESET}")
+        print(f"\n  {BOLD}a = HANDS-FREE (drop over and over)     Enter = record one drop{RESET}")
+        print("  z = zone     h = height        s = surface/tilt    n = next unfinished zone")
+        print("  p = progress t = test sensors  c = calibrate       q = quit")
+        cmd = input("> ").strip().lower()
+        if cmd == "":
+            if record_one(rx, setup, trial, cal, cal_path, args):
+                now = count_good(read_log()).get((setup["height"], setup["zone"]), 0)
+                if good < args.target <= now:
+                    print(f"\n  {GREEN}{BOLD}{setup['zone'].upper()} at {setup['height']} cm is done!{RESET}"
+                          "  Press n for the next zone.")
+        elif cmd == "a":
+            record_hands_free(rx, setup, cal, cal_path, args)
+        elif cmd == "q":
+            break
+        elif cmd == "h":
+            setup["height"] = ask_height(setup["height"])
+        elif cmd == "z":
+            setup["zone"] = ask_zone(setup["zone"])
+        elif cmd == "s":
+            setup["surface"] = ask_surface(setup["surface"])
+            setup["tilt"] = ask_tilt(setup["tilt"])
+        elif cmd == "n":
+            zone = next_zone(setup, args.target)
+            if zone:
+                setup["zone"] = zone
+            else:
+                print(f"  {GREEN}No other zone needs drops at {setup['height']} cm. Press h to change height.{RESET}")
+        elif cmd == "p":
+            print_progress(args.target, (setup["height"], setup["zone"]))
+        elif cmd == "t":
+            check_sensors(rx)
+        elif cmd == "c":
+            new_cal, new_path = run_calibration(rx)
+            if new_cal:
+                cal, cal_path = new_cal, new_path
+        else:
+            print(f"  {YELLOW}'{cmd}' isn't one of the options.{RESET}")
+    print(f"\nYour drops are in {DROPS_DIR}")
+
+
+# --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
+def positive_int(text):
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return n
+
+
 def main():
     parser = argparse.ArgumentParser(description="Record helmet drop tests.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="show live sensor readings, record nothing")
+    mode.add_argument("--calibrate", action="store_true", help="calibrate, then stop")
+    mode.add_argument("--progress", action="store_true", help="show how many drops are done, then stop")
     parser.add_argument("--port", help="receiver COM port, e.g. COM7 (found automatically if left out)")
+    parser.add_argument("--target", type=positive_int, default=TARGET_PER_COMBO,
+                        help=f"good drops wanted per height and zone (default {TARGET_PER_COMBO})")
     parser.add_argument("--trigger", type=float, default=3.0,
                         help="how hard a hit (in g, above normal gravity) counts as the impact (default 3)")
     parser.add_argument("--timeout", type=float, default=180,
                         help="seconds to wait for an impact before giving up (default 180)")
     args = parser.parse_args()
 
-    print(f"{BOLD}Helmet Impact Logger{RESET}")
-    port = args.port or find_receiver_port()
-    print(f"Receiver on {port}. Data folder: {DATA_DIR}")
-    rx = ReceiverLink(port)
+    if args.progress:
+        print_progress(args.target)
+        return
 
+    port = args.port or find_receiver_port()
+    try:
+        rx = ReceiverLink(port)
+    except serial.SerialException:
+        sys.exit(f"{RED}Can't open {port}. Close any other program using it (Serial Monitor?) "
+                 f"and check the cable.{RESET}")
+    print(f"Receiver on {port}")
     end = time.time() + 4
-    while rx.status is None and time.time() < end:
+    while rx.problem() and time.time() < end:
         time.sleep(0.1)
     print(rx.status_text())
 
-    cal, cal_path = choose_calibration(rx)
-
-    print(f"\n{BOLD}Drop setup{RESET}  (keep surface and tilt the SAME for every trial in a zone)")
-    setup = {"height": ask_height(), "zone": ask_zone(), "surface": ask_surface(), "tilt": ask_tilt()}
-
-    while rx.alive:
-        trial = next_trial(setup["height"], setup["zone"])
-        flush_keys()
-        print(f"\n{rx.status_text()}")
-        print(f"{BOLD}[{setup['height']} cm | {setup['zone']} | trial {trial} | "
-              f"{setup['surface']} | tilt {setup['tilt']} deg]{RESET}")
-        cmd = input("Enter = record   h = height   z = zone   s = surface/tilt   "
-                    "c = calibrate   q = quit\n> ").strip().lower()
-        if cmd == "q":
-            break
-        if cmd == "h":
-            setup["height"] = ask_height(setup["height"])
-            continue
-        if cmd == "z":
-            setup["zone"] = ask_zone(setup["zone"])
-            continue
-        if cmd == "s":
-            setup["surface"] = ask_surface(setup["surface"])
-            setup["tilt"] = ask_tilt(setup["tilt"])
-            continue
-        if cmd == "c":
-            new_cal, new_path = run_calibration(rx)
-            if new_cal:
-                cal, cal_path = new_cal, new_path
-            continue
-        if cmd:
-            print("  Unknown command.")
-            continue
-
-        flush_keys()
-        rx.arm(args.trigger)
-        print(f"\n{BOLD}{GREEN}  ARMED - take your time and drop when ready.{RESET}")
-        print("  It records automatically when the helmet hits.  (press any key = cancel, back to menu)")
-        try:
-            result = rx.wait_for_impact(args.timeout, cancel_check=key_pressed)
-        except KeyboardInterrupt:
-            result = "cancelled"
-        if result == "cancelled":
-            rx.disarm()
-            print(f"  {YELLOW}Cancelled - back to the menu.{RESET}")
-            continue
-        if result is None:
-            print(f"  {YELLOW}No impact detected after {args.timeout:g} s - cancelled.{RESET}")
-            continue
-        print(f"  {GREEN}Impact detected!{RESET} Kept 0.5 s before and 1.5 s after.")
-        ext_raw, int_raw = result
-        rows, stats = build_drop(ext_raw, int_raw, cal)
-        if not rows:
-            print(f"  {RED}No data arrived. Are both sensor boards powered on?{RESET}")
-            continue
-        print_summary(stats)
-
-        flush_keys()
-        answer = input("\n  Save this drop?  Enter = save   n = throw away   "
-                       "or type a note and press Enter\n> ").strip()
-        if answer.lower() == "n":
-            print(f"  {YELLOW}Discarded. Trial {trial} will be repeated.{RESET}")
-            continue
-        name = save_drop(rows, stats, setup, trial, cal_path, answer)
-        print(f"  {GREEN}Saved data/drops/{name}{RESET}")
-
-    rx.alive = False
-    print("Bye! Your drops are in", DROPS_DIR)
+    try:
+        if args.check:
+            check_sensors(rx)
+        elif args.calibrate:
+            run_calibration(rx)
+        else:
+            record_drops(rx, args)
+    finally:
+        rx.alive = False
 
 
 if __name__ == "__main__":

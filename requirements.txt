@@ -1,0 +1,6 @@
+pyserial
+numpy>=2.0
+pandas
+scikit-learn
+matplotlib
+joblib

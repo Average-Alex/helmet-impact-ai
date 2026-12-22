@@ -2,10 +2,11 @@
 //
 // - Broadcasts its clock 20 times a second so both sensor boards share one timeline.
 // - Receives sample packets from both sensor boards over ESP-NOW.
-// - Converts raw numbers to g and deg/s and prints one line per sample over USB:
-//     E,<ms>,<x_g>,<y_g>,<z_g>                          external KX134
-//     I,<ms>,<x_g>,<y_g>,<z_g>,<gx_dps>,<gy_dps>,<gz_dps> internal LSM6DSO
+// - Converts raw numbers to g and prints one line per sample over USB:
+//     E,<ms>,<x_g>,<y_g>,<z_g>      outside sensor (shell)
+//     I,<ms>,<x_g>,<y_g>,<z_g>      inside sensor (head)
 //     #STATUS,<ext_hz>,<int_hz>,<ext_lost>,<int_lost>,<queue_drops>   once a second
+//     #CONFLICT,<ext>,<int>   once a second; 1 = two boards both claim to be that sensor
 // - Onboard LED: solid = both sensors streaming, blinking = something is missing.
 //
 // No sensor is wired to this board.
@@ -22,6 +23,7 @@ const uint8_t BROADCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 // Packets arrive on the Wi-Fi task; they wait in this queue until loop() prints them.
 struct RxItem {
+  uint8_t mac[6];
   uint8_t len;
   uint8_t data[250];
 };
@@ -38,12 +40,15 @@ struct SensorStats {
   uint32_t lostPackets = 0;
   uint32_t samplesThisSecond = 0;
   uint32_t hz = 0;
+  uint8_t mac[6] = {0};       // which board sent the last packet
+  uint32_t macChanges = 0;    // how often the sending board changed this second
 };
 SensorStats extStream, intStream;
 
-void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
+void onReceive(RecvInfo info, const uint8_t* data, int len) {
   if (len < (int)sizeof(PacketHeader) || len > 250) return;
   RxItem item;
+  memcpy(item.mac, senderMac(info), 6);
   item.len = len;
   memcpy(item.data, data, len);
   if (xQueueSend(rxQueue, &item, 0) != pdTRUE) queueDrops++;
@@ -56,7 +61,12 @@ void sendBeacon(void*) {
   esp_now_send(BROADCAST, (uint8_t*)&b, sizeof(b));
 }
 
-void trackSeq(SensorStats& st, uint16_t seq) {
+void trackSeq(SensorStats& st, uint16_t seq, const uint8_t* mac) {
+  if (memcmp(st.mac, mac, 6) != 0) {  // a different board: its packet numbers are unrelated
+    if (st.seen) st.macChanges++;
+    memcpy(st.mac, mac, 6);
+    st.seen = false;
+  }
   if (st.seen) {
     uint16_t gap = (uint16_t)(seq - st.lastSeq - 1);
     if (gap > 0 && gap < 1000) st.lostPackets += gap;
@@ -73,29 +83,19 @@ void handlePacket(const RxItem& item) {
   static char out[1200];
   int n = 0;
 
-  if (h.type == PKT_EXT && item.len == sizeof(ExtPacket)) {
-    ExtPacket p;
+  if ((h.type == PKT_EXT || h.type == PKT_INT) && item.len == sizeof(AccelPacket)) {
+    bool outside = h.type == PKT_EXT;
+    SensorStats& st = outside ? extStream : intStream;
+    AccelPacket p;
     memcpy(&p, item.data, sizeof(p));
-    trackSeq(extStream, h.seq);
-    for (int i = 0; i < EXT_PER_PACKET; i++) {
-      const ExtSample& s = p.s[i];
-      n += snprintf(out + n, sizeof(out) - n, "E,%lu,%.3f,%.3f,%.3f\n",
-                    (unsigned long)s.ms,
-                    s.ax * EXT_G_PER_COUNT, s.ay * EXT_G_PER_COUNT, s.az * EXT_G_PER_COUNT);
+    trackSeq(st, h.seq, item.mac);
+    for (int i = 0; i < SAMPLES_PER_PACKET; i++) {
+      const AccelSample& s = p.s[i];
+      n += snprintf(out + n, sizeof(out) - n, "%c,%lu,%.3f,%.3f,%.3f\n",
+                    outside ? 'E' : 'I', (unsigned long)s.ms,
+                    s.ax * G_PER_COUNT, s.ay * G_PER_COUNT, s.az * G_PER_COUNT);
     }
-    extStream.samplesThisSecond += EXT_PER_PACKET;
-  } else if (h.type == PKT_INT && item.len == sizeof(IntPacket)) {
-    IntPacket p;
-    memcpy(&p, item.data, sizeof(p));
-    trackSeq(intStream, h.seq);
-    for (int i = 0; i < INT_PER_PACKET; i++) {
-      const IntSample& s = p.s[i];
-      n += snprintf(out + n, sizeof(out) - n, "I,%lu,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f\n",
-                    (unsigned long)s.ms,
-                    s.ax * INT_G_PER_COUNT, s.ay * INT_G_PER_COUNT, s.az * INT_G_PER_COUNT,
-                    s.gx * INT_DPS_PER_COUNT, s.gy * INT_DPS_PER_COUNT, s.gz * INT_DPS_PER_COUNT);
-    }
-    intStream.samplesThisSecond += INT_PER_PACKET;
+    st.samplesThisSecond += SAMPLES_PER_PACKET;
   }
 
   if (n > 0) Serial.write((const uint8_t*)out, n);
@@ -154,6 +154,10 @@ void loop() {
                   (unsigned long)extStream.hz, (unsigned long)intStream.hz,
                   (unsigned long)extStream.lostPackets, (unsigned long)intStream.lostPackets,
                   (unsigned long)queueDrops);
+    // One swap is just a replaced board; constant swapping means two boards have the same role.
+    Serial.printf("#CONFLICT,%d,%d\n", extStream.macChanges > 2, intStream.macChanges > 2);
+    extStream.macChanges = 0;
+    intStream.macChanges = 0;
     Serial.printf("#TEMP,%.1f\n", temperatureRead());  // chip temperature in C
   }
 

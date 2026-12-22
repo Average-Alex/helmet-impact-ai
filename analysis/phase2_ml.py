@@ -3,21 +3,27 @@ Phase 2 - Helmet Impact ML
 ==========================
 Can the sensor on the OUTSIDE of the helmet tell us what the HEAD inside felt?
 
-    python analysis/phase2_ml.py
+    python analysis/phase2_ml.py                  # the new drops (both sensors 64 g)
+    python analysis/phase2_ml.py --data old       # the first 115 drops (16 g inside sensor + gyroscope)
+    python analysis/phase2_ml.py --data all       # both together
+    python analysis/phase2_ml.py --threshold 20   # change the "check this player" g level
 
 What it does, step by step:
-  1. Reads every drop in data/drops/ plus data/drop_log.csv.
+  1. Reads every drop listed in the drop log.
   2. Measures features of the EXTERNAL impact waveform only (peak, duration, impulse, jerk...).
   3. Trains models to predict two things about the HEAD (internal sensor):
-        a) peak g-force          b) peak rotation speed (deg/s)
+        a) peak g-force
+        b) peak rotation speed (deg/s) - old drops only, the new inside sensor has no gyroscope
   4. Tests every model fairly with K-fold cross-validation (each drop is predicted by a
      model that never saw it), and compares against simply trusting the external reading.
-  5. Saves poster charts, tables and the trained models in analysis/results/.
+  5. Saves poster charts, tables and the trained models in analysis/results_64g/
+     (old drops: analysis/results/, both: analysis/results_all/).
 
 Only drops without clipping or data gaps at the impact are used (see "Which drops are used").
 """
 
-import json
+import argparse
+import sys
 import warnings
 from pathlib import Path
 
@@ -37,20 +43,23 @@ from sklearn.preprocessing import StandardScaler
 warnings.filterwarnings("ignore", category=UserWarning)
 
 PROJECT = Path(__file__).resolve().parent.parent
-DROPS = PROJECT / "data" / "drops"
-LOG = PROJECT / "data" / "drop_log.csv"
-OUT = PROJECT / "analysis" / "results"
-CHARTS = OUT / "charts"
+OLD, NEW = PROJECT / "data", PROJECT / "data" / "64g"
+# --data choice -> (folders holding drop_log.csv and drops/, where results go)
+DATASETS = {
+    "new": ([NEW], PROJECT / "analysis" / "results_64g"),
+    "old": ([OLD], PROJECT / "analysis" / "results"),
+    "all": ([OLD, NEW], PROJECT / "analysis" / "results_all"),
+}
+MIN_DROPS = 10           # 5-fold testing needs at least 2 drops in every fold
 
 IMPACT_MS = 500          # the logger keeps 500 ms before the impact trigger
 SEED = 42
 ZONES = ["front", "left", "right", "rear", "top"]
-HEIGHTS = [4, 7, 10]
-SIDELINE_THRESHOLD_G = 10.0   # demo "check this player" threshold on HEAD g (scaled to these gentle drops)
+SIDELINE_THRESHOLD_G = 10.0   # demo "check this player" threshold on HEAD g (or use --threshold)
 
 # ---- chart style (validated palette; text stays in neutral inks) ----
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
-HEIGHT_RAMP = {4: "#84b9f3", 7: "#257de0", 10: "#0f4a96"}   # light -> dark = low -> high
+LIGHT_BLUE, DARK_BLUE = "#84b9f3", "#0f4a96"   # low drop -> high drop
 INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 plt.rcParams.update({
     "font.family": ["Segoe UI", "DejaVu Sans"],
@@ -141,25 +150,33 @@ def extract_targets(df):
     t = i["timestamp_ms"].to_numpy(float)
     near = (t >= IMPACT_MS - 30) & (t <= IMPACT_MS + 150)
     rot = (t >= IMPACT_MS - 30) & (t <= IMPACT_MS + 400)
-    return {
-        "int_peak_g": i["int_mag_g"].to_numpy(float)[near].max(),
-        "int_rot_peak_dps": i["int_gyro_dps"].to_numpy(float)[rot].max(),
-    }
+    out = {"int_peak_g": i["int_mag_g"].to_numpy(float)[near].max()}
+    if "int_gyro_dps" in i:   # only the old inside sensor had a gyroscope
+        out["int_rot_peak_dps"] = i["int_gyro_dps"].to_numpy(float)[rot].max()
+    return out
 
 
-def build_dataset():
-    log = pd.read_csv(LOG)
+def build_dataset(folders):
     rows = []
-    for _, r in log.iterrows():
-        df = pd.read_csv(DROPS / r["file"])
-        feats = extract_features(df)
-        if feats is None:
+    for folder in folders:
+        if not (folder / "drop_log.csv").exists():
             continue
-        rows.append({**r.to_dict(), **feats, **extract_targets(df)})
+        for _, r in pd.read_csv(folder / "drop_log.csv").iterrows():
+            path = folder / "drops" / r["file"]
+            df = pd.read_csv(path)
+            feats = extract_features(df)
+            if feats is None or df["int_mag_g"].isna().all():
+                continue
+            rows.append({**r.to_dict(), "path": path.relative_to(PROJECT).as_posix(),
+                         **feats, **extract_targets(df)})
+    if not rows:
+        return pd.DataFrame()
     data = pd.DataFrame(rows)
     ext_ok = (data["ext_clipped"] == "no") & (data["impact_gap_ms"] <= 5)
     data["use_for_g"] = ext_ok & (data["int_clipped"] == "no")
-    data["use_for_rotation"] = ext_ok & (data["gyro_clipped"] == "no")
+    data["use_for_rotation"] = False
+    if "int_rot_peak_dps" in data:
+        data["use_for_rotation"] = ext_ok & (data["gyro_clipped"] == "no") & data["int_rot_peak_dps"].notna()
     return data
 
 
@@ -207,8 +224,11 @@ def evaluate(data, target):
                 rmses.append(np.sqrt(mean_squared_error(y[te], p)))
             preds[name] = cross_val_predict(model, X, y, cv=kf)
             # Harder test: predict a whole zone the model has never seen.
-            uz = cross_val_predict(model, X, y, cv=LeaveOneGroupOut(), groups=zone_groups)
-            unseen_zone_r2 = r2_score(y, uz)
+            if len(set(zone_groups)) > 1:
+                uz = cross_val_predict(model, X, y, cv=LeaveOneGroupOut(), groups=zone_groups)
+                unseen_zone_r2 = r2_score(y, uz)
+            else:
+                unseen_zone_r2 = np.nan
         results.append({
             "target": target, "model": name, "drops": len(y),
             "R2_mean": np.mean(r2s), "R2_sd": np.std(r2s),
@@ -254,9 +274,10 @@ def save(fig, name):
 
 def chart_attenuation(data):
     d = data[data["use_for_g"]]
-    ext = d.groupby("height_cm")["ext_peak_g"].agg(["mean", "std"]).reindex(HEIGHTS)
-    intl = d.groupby("height_cm")["int_peak_g"].agg(["mean", "std"]).reindex(HEIGHTS)
-    x = np.arange(len(HEIGHTS))
+    heights = sorted(d["height_cm"].unique())
+    ext = d.groupby("height_cm")["ext_peak_g"].agg(["mean", "std"]).fillna(0)
+    intl = d.groupby("height_cm")["int_peak_g"].agg(["mean", "std"]).fillna(0)
+    x = np.arange(len(heights))
     w = 0.36
     fig, ax = plt.subplots(figsize=(7.5, 4.6))
     for off, s, colour, label in [(-w / 2 - 0.01, ext, BLUE, "Outside the helmet (shell)"),
@@ -265,10 +286,10 @@ def chart_attenuation(data):
                error_kw={"ecolor": INK2, "elinewidth": 1, "capsize": 3})
         for xi, (m, sd) in zip(x + off, zip(s["mean"], s["std"])):
             ax.text(xi, m + sd + 0.4, f"{m:.1f}", ha="center", va="bottom", fontsize=10, color=INK)
-    ax.set_xticks(x, [f"{h} cm" for h in HEIGHTS])
+    ax.set_xticks(x, [f"{h} cm" for h in heights])
     ax.set_xlabel("Drop height")
     ax.set_ylabel("Peak g-force (mean ± 1 SD)")
-    ax.set_title("The helmet reduces the impact the head feels", loc="left")
+    ax.set_title("Impact on the shell and on the head, by drop height", loc="left")
     ax.legend(loc="upper left")
     ax.grid(axis="x", visible=False)
     save(fig, "1_shell_vs_head_by_height.png")
@@ -296,10 +317,10 @@ def chart_pred_vs_actual(y, preds, scores, target, unit, fname, title):
     save(fig, fname)
 
 
-def chart_error_bars(scores_g, scores_r):
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
-    for ax, sc, unit, title in [(axes[0], scores_g, "g", "Head g-force"),
-                                (axes[1], scores_r, "°/s", "Head rotation speed")]:
+def chart_error_bars(panels):
+    """panels = [(scores, unit, title), ...]"""
+    fig, axes = plt.subplots(1, len(panels), figsize=(5.5 * len(panels) + 1, 4.2))
+    for ax, (sc, unit, title) in zip(np.atleast_1d(axes), panels):
         y = np.arange(len(sc))[::-1]
         ax.barh(y, sc["RMSE_mean"], xerr=sc["RMSE_sd"], color=BLUE, height=0.6,
                 error_kw={"ecolor": INK2, "elinewidth": 1, "capsize": 3})
@@ -336,27 +357,29 @@ def chart_importance(rf, fname, title):
 def chart_rotation_by_zone(data):
     d = data[data["use_for_rotation"]]
     m = d.groupby(["zone", "height_cm"])["int_rot_peak_dps"].mean().unstack().reindex(ZONES)
+    heights = sorted(m.columns)
+    ramp = matplotlib.colors.LinearSegmentedColormap.from_list("height", [LIGHT_BLUE, BLUE, DARK_BLUE])
     x = np.arange(len(ZONES))
-    w = 0.26
+    w = 0.78 / len(heights)
     fig, ax = plt.subplots(figsize=(8.5, 4.6))
-    for k, h in enumerate(HEIGHTS):
-        ax.bar(x + (k - 1) * (w + 0.015), m[h], w, color=HEIGHT_RAMP[h], label=f"{h} cm")
-    for xi, v in zip(x + (w + 0.015), m[10]):
-        ax.text(xi, v + 5, f"{v:.0f}", ha="center", va="bottom", fontsize=9)
+    for k, h in enumerate(heights):
+        ax.bar(x + (k - (len(heights) - 1) / 2) * (w + 0.015), m[h], w,
+               color=ramp(k / max(len(heights) - 1, 1)), label=f"{h} cm")
     ax.set_xticks(x, [z.capitalize() for z in ZONES])
     ax.set_xlabel("Where the helmet hit")
     ax.set_ylabel("Peak head rotation (°/s, mean)")
-    ax.set_title("Side and rear hits twist the head the most", loc="left")
+    ax.set_title("Head rotation by impact zone", loc="left")
     ax.legend(title="Drop height", loc="upper right")
     ax.grid(axis="x", visible=False)
     save(fig, "6_head_rotation_by_zone.png")
 
 
 def chart_example(data):
-    # A typical clean 10 cm drop: the one closest to the median shell peak
-    d = data[(data["height_cm"] == 10) & data["use_for_g"]]
+    # A typical clean drop from the highest height: the one closest to the median shell peak
+    d = data[data["use_for_g"]]
+    d = d[d["height_cm"] == d["height_cm"].max()]
     row = d.iloc[(d["ext_peak_g"] - d["ext_peak_g"].median()).abs().argmin()]
-    df = pd.read_csv(DROPS / row["file"])
+    df = pd.read_csv(PROJECT / row["path"])
     w = df[(df["timestamp_ms"] >= IMPACT_MS - 30) & (df["timestamp_ms"] <= IMPACT_MS + 80)]
     t = w["timestamp_ms"] - row["ext_peak_time_ms"]
     fig, ax = plt.subplots(figsize=(8, 4.4))
@@ -375,75 +398,71 @@ def chart_example(data):
     save(fig, "7_one_impact_up_close.png")
 
 
-def chart_freefall(data):
-    d = data[data["ext_freefall_ms"] > 20]
-    fig, ax = plt.subplots(figsize=(7, 4.4))
-    jitter = np.random.default_rng(SEED).uniform(-0.25, 0.25, len(d))
-    ax.scatter(d["height_cm"] + jitter, d["ext_freefall_ms"], s=22, color=BLUE, alpha=0.75,
-               edgecolor="white", linewidth=0.6, label="Measured by the external sensor")
-    hh = np.linspace(3, 11, 50)
-    ax.plot(hh, 1000 * np.sqrt(2 * hh / 100 / 9.81), color=INK2, lw=1.5, ls="--",
-            label="Physics: t = √(2h / g)")
-    ax.set_xticks(HEIGHTS, [f"{h} cm" for h in HEIGHTS])
-    ax.set_xlabel("Drop height")
-    ax.set_ylabel("Free-fall time before impact (ms)")
-    ax.set_title("Sensor check: free-fall time matches physics", loc="left")
-    ax.legend(loc="upper left")
-    save(fig, "8_freefall_vs_physics.png")
-
-
 # =========================================================================
 # 4. Run everything
 # =========================================================================
+def train_target(data, target, unit, short, pred_chart, importance_chart, words, decimals):
+    """Test, train and save everything for one target. Returns (scores, predictions)."""
+    y = data[target].to_numpy(float)
+    scores, preds = evaluate(data, target)
+    column = {"int_peak_g": "actual_head_g", "int_rot_peak_dps": "actual_head_rot_dps"}[target]
+    pd.DataFrame({"file": data["file"], column: y, **{f"pred_{k}": v for k, v in preds.items()}}) \
+        .round(decimals).to_csv(OUT / f"predictions_{short}.csv", index=False)
+    rf, ridge = fit_final(data, target)
+    joblib.dump({"features": FEATURES, "rf": rf, "ridge": ridge}, OUT / "models" / f"{short}_model.joblib")
+    chart_pred_vs_actual(y, preds, scores, target, unit, pred_chart, f"Predicting {words} from the shell sensor")
+    chart_importance(rf, importance_chart, f"What the model uses to predict {words}")
+    return scores, preds
+
+
 def main():
-    OUT.mkdir(parents=True, exist_ok=True)
+    global OUT, CHARTS
+    parser = argparse.ArgumentParser(description="Train and test the head-impact models.")
+    parser.add_argument("--data", choices=list(DATASETS), default="new",
+                        help="which drops to use: new = 64 g sensors (default), old = first 115 drops, all = both")
+    parser.add_argument("--threshold", type=float, default=SIDELINE_THRESHOLD_G,
+                        help=f"head g that counts as a hard hit in the sideline check (default {SIDELINE_THRESHOLD_G:g})")
+    args = parser.parse_args()
+    folders, OUT = DATASETS[args.data]
+    CHARTS = OUT / "charts"
+
     print("Reading drops and measuring features...")
-    data = build_dataset()
-    data.to_csv(OUT / "features_and_targets.csv", index=False)
-    dg = data[data["use_for_g"]].reset_index(drop=True)
+    data = build_dataset(folders)
+    dg = data[data["use_for_g"]].reset_index(drop=True) if len(data) else data
+    if len(dg) < MIN_DROPS:
+        sys.exit(f"Only {len(dg)} good drops so far - training needs at least {MIN_DROPS}. "
+                 "Record more drops first (python helmet.py).")
     dr = data[data["use_for_rotation"]].reset_index(drop=True)
-    print(f"  {len(data)} drops read: {len(dg)} usable for head g-force, {len(dr)} for head rotation")
+    has_rotation = len(dr) >= MIN_DROPS
+    print(f"  {len(data)} drops read: {len(dg)} usable for head g-force"
+          + (f", {len(dr)} for head rotation" if has_rotation else " (no gyroscope, so no rotation model)"))
 
-    print("Training and cross-validating models (this takes a minute)...")
-    scores_g, preds_g = evaluate(dg, "int_peak_g")
-    scores_r, preds_r = evaluate(dr, "int_rot_peak_dps")
-    scores = pd.concat([scores_g, scores_r]).round(3)
+    (OUT / "models").mkdir(parents=True, exist_ok=True)
+    data.to_csv(OUT / "features_and_targets.csv", index=False)
+
+    print("Training, cross-validating and drawing charts (this takes a minute)...")
+    scores_g, preds_g = train_target(dg, "int_peak_g", "g", "head_g", "2_predicted_vs_actual_head_g.png",
+                                     "5a_what_matters_head_g.png", "head g-force", 3)
+    panels = [(scores_g, "g", "Head g-force")]
+    if has_rotation:
+        scores_r, _ = train_target(dr, "int_rot_peak_dps", "°/s", "head_rotation",
+                                   "3_predicted_vs_actual_head_rotation.png",
+                                   "5b_what_matters_head_rotation.png", "head rotation", 2)
+        panels.append((scores_r, "°/s", "Head rotation speed"))
+        chart_rotation_by_zone(data)
+    scores = pd.concat([p[0] for p in panels]).round(3)
     scores.to_csv(OUT / "model_scores.csv", index=False)
-
-    side = sideline_check(dg["int_peak_g"].to_numpy(), preds_g, SIDELINE_THRESHOLD_G)
+    side = sideline_check(dg["int_peak_g"].to_numpy(), preds_g, args.threshold)
     side.to_csv(OUT / "sideline_check.csv", index=False)
-
-    pd.DataFrame({"file": dg["file"], "actual_head_g": dg["int_peak_g"],
-                  **{f"pred_{k}": v for k, v in preds_g.items()}}).round(3) \
-        .to_csv(OUT / "predictions_head_g.csv", index=False)
-    pd.DataFrame({"file": dr["file"], "actual_head_rot_dps": dr["int_rot_peak_dps"],
-                  **{f"pred_{k}": v for k, v in preds_r.items()}}).round(2) \
-        .to_csv(OUT / "predictions_head_rotation.csv", index=False)
-
-    rf_g, ridge_g = fit_final(dg, "int_peak_g")
-    rf_r, ridge_r = fit_final(dr, "int_rot_peak_dps")
-    (OUT / "models").mkdir(exist_ok=True)
-    joblib.dump({"features": FEATURES, "rf": rf_g, "ridge": ridge_g}, OUT / "models" / "head_g_model.joblib")
-    joblib.dump({"features": FEATURES, "rf": rf_r, "ridge": ridge_r}, OUT / "models" / "head_rotation_model.joblib")
-
-    print("Drawing charts...")
     chart_attenuation(data)
-    chart_pred_vs_actual(dg["int_peak_g"].to_numpy(), preds_g, scores_g, "int_peak_g", "g",
-                         "2_predicted_vs_actual_head_g.png", "Predicting head g-force from the shell sensor")
-    chart_pred_vs_actual(dr["int_rot_peak_dps"].to_numpy(), preds_r, scores_r, "int_rot_peak_dps", "°/s",
-                         "3_predicted_vs_actual_head_rotation.png",
-                         "Predicting head rotation from the shell sensor")
-    chart_error_bars(scores_g, scores_r)
-    chart_importance(rf_g, "5a_what_matters_head_g.png", "What the model uses to predict head g-force")
-    chart_importance(rf_r, "5b_what_matters_head_rotation.png", "What the model uses to predict head rotation")
-    chart_rotation_by_zone(data)
+    chart_error_bars(panels)
     chart_example(data)
 
     pd.set_option("display.width", 160)
     print("\n=== Model scores (5-fold CV repeated 10x; 'unseen zone' = trained without that zone) ===")
     print(scores[["target", "model", "drops", "R2_mean", "R2_sd", "RMSE_mean", "RMSE_sd", "R2_unseen_zone"]]
           .to_string(index=False))
-    print(f"\n=== Sideline check: flag drops where the head reached >= {SIDELINE_THRESHOLD_G:g} g ===")
+    print(f"\n=== Sideline check: flag drops where the head reached >= {args.threshold:g} g ===")
     print(side.to_string(index=False))
     print(f"\nEverything saved in {OUT}")
 

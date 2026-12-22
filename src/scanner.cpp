@@ -12,7 +12,7 @@ const unsigned long SCAN_INTERVAL_MS = 3000;
 // Returns a friendly name for addresses we expect to see.
 const char* deviceName(uint8_t address) {
   if (address == 0x1E || address == 0x1F) return "KX134";
-  if (address == 0x6A || address == 0x6B) return "LSM6DSO / ISM330DHCX";
+  if (address == 0x6A || address == 0x6B) return "LSM6DSO (the OLD inside sensor)";
   return "unknown device";
 }
 

@@ -2,6 +2,23 @@
 // Shared by sender.cpp and receiver.cpp so both sides always agree.
 #pragma once
 #include <stdint.h>
+#include <esp_idf_version.h>
+#include <esp_now.h>
+
+// Newer ESP32 toolchains pass different arguments to the ESP-NOW callbacks.
+// These names make the same code build on old and new versions.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+typedef const esp_now_recv_info_t* RecvInfo;
+inline const uint8_t* senderMac(RecvInfo info) { return info->src_addr; }
+#else
+typedef const uint8_t* RecvInfo;
+inline const uint8_t* senderMac(RecvInfo info) { return info; }
+#endif
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+typedef const wifi_tx_info_t* SentInfo;
+#else
+typedef const uint8_t* SentInfo;
+#endif
 
 // All boards must use the same Wi-Fi channel.
 const uint8_t WIFI_CHANNEL = 1;
@@ -12,8 +29,8 @@ const uint16_t PACKET_MAGIC = 0x4D48;
 // What kind of packet it is.
 enum PacketType : uint8_t {
   PKT_BEACON = 1,  // receiver -> senders: "here is my clock"
-  PKT_EXT    = 2,  // external sensor (KX134) samples
-  PKT_INT    = 3,  // internal sensor (LSM6DSO) samples
+  PKT_EXT    = 2,  // samples from the OUTSIDE sensor (on the shell)
+  PKT_INT    = 3,  // samples from the INSIDE sensor (on the headform)
 };
 
 struct __attribute__((packed)) PacketHeader {
@@ -29,34 +46,20 @@ struct __attribute__((packed)) BeaconPacket {
   int64_t receiverTimeUs;
 };
 
-// One reading from the KX134: time + raw X/Y/Z acceleration.
-struct __attribute__((packed)) ExtSample {
+// One reading from a KX134: time + raw X/Y/Z acceleration. Both helmet boards send these;
+// the packet type (PKT_EXT or PKT_INT) says which board it came from.
+struct __attribute__((packed)) AccelSample {
   uint32_t ms;              // receiver time in milliseconds
   int16_t  ax, ay, az;      // raw sensor counts
 };
 
-// One reading from the LSM6DSO (internal): time + raw acceleration + raw rotation.
-struct __attribute__((packed)) IntSample {
-  uint32_t ms;
-  int16_t  ax, ay, az;      // acceleration counts
-  int16_t  gx, gy, gz;      // gyroscope counts
-};
-
 // Samples are sent in batches (an ESP-NOW packet can hold up to 250 bytes).
-const int EXT_PER_PACKET = 20;   // 6 + 20*10 = 206 bytes
-const int INT_PER_PACKET = 12;   // 6 + 12*16 = 198 bytes
+const int SAMPLES_PER_PACKET = 20;   // 6 + 20*10 = 206 bytes
 
-struct __attribute__((packed)) ExtPacket {
+struct __attribute__((packed)) AccelPacket {
   PacketHeader h;
-  ExtSample s[EXT_PER_PACKET];
+  AccelSample s[SAMPLES_PER_PACKET];
 };
 
-struct __attribute__((packed)) IntPacket {
-  PacketHeader h;
-  IntSample s[INT_PER_PACKET];
-};
-
-// Conversions from raw counts to real units (from the datasheets).
-const float EXT_G_PER_COUNT   = 64.0f / 32768.0f;  // KX134 at +/-64 g  -> 512 counts per g
-const float INT_G_PER_COUNT   = 0.000488f;         // LSM6DSO at +/-16 g -> 0.488 mg per count
-const float INT_DPS_PER_COUNT = 0.070f;            // LSM6DSO at +/-2000 deg/s -> 70 mdps per count
+// Conversion from raw counts to g (from the datasheet).
+const float G_PER_COUNT = 64.0f / 32768.0f;  // KX134 at +/-64 g -> 512 counts per g

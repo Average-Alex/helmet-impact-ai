@@ -1,10 +1,9 @@
 // sender.cpp - runs on BOTH sensor boards.
 //
-// At power-on it looks for a sensor on the I2C wires:
-//   KX134                found -> acts as the EXTERNAL sensor (+/-64 g, acceleration only)
-//   LSM6DSO / ISM330DHCX found -> acts as the INTERNAL sensor (+/-16 g + gyroscope +/-2000 deg/s)
-// (Your internal board turned out to be an LSM6DSO: same family, chip ID 0x6C.
-//  Both chips use the same registers for everything this program does.)
+// Both boards carry the same sensor (KX134, +/-64 g), so a board can't tell by itself
+// whether it is on the shell or on the head. The program you upload decides:
+//   pio run -e sender_outside -t upload   -> the board on the SHELL
+//   pio run -e sender_inside  -t upload   -> the board on the HEADFORM
 // It then reads the sensor 1000 times a second and sends the readings
 // wirelessly (ESP-NOW) to the receiver board.
 //
@@ -33,19 +32,19 @@ const uint8_t KX_XOUT_L         = 0x08;  // 6 bytes: X, Y, Z (low byte first)
 const uint8_t KX_CNTL1          = 0x1B;
 const uint8_t KX_ODCNTL         = 0x21;
 
-// LSM6DSO / ISM330DHCX (ST "LSM6" family - same register layout)
-const uint8_t ISM_WHO_AM_I       = 0x0F;
-const uint8_t LSM6DSO_ID         = 0x6C;
-const uint8_t ISM330DHCX_ID      = 0x6B;
-const uint8_t ISM_CTRL1_XL       = 0x10;  // accelerometer settings
-const uint8_t ISM_CTRL2_G        = 0x11;  // gyroscope settings
-const uint8_t ISM_CTRL3_C        = 0x12;  // general settings
-const uint8_t ISM_OUTX_L_G       = 0x22;  // 12 bytes: gyro X,Y,Z then accel X,Y,Z
-
 // ---------------- State ----------------
-uint8_t sensorType = 0;  // PKT_EXT or PKT_INT once a sensor is found
+// Which board this is - set by the build_flags in platformio.ini.
+#if defined(SENSOR_OUTSIDE)
+const uint8_t SENSOR_TYPE = PKT_EXT;
+const char* const ROLE = "OUTSIDE (shell)";
+#elif defined(SENSOR_INSIDE)
+const uint8_t SENSOR_TYPE = PKT_INT;
+const char* const ROLE = "INSIDE (head)";
+#else
+#error "Build with -e sender_outside or -e sender_inside"
+#endif
+
 uint8_t sensorAddr = 0;
-const char* internalChipName = "";
 
 // Clock sync: receiverTime = localTime + offsetUs
 portMUX_TYPE syncLock = portMUX_INITIALIZER_UNLOCKED;
@@ -58,8 +57,7 @@ uint8_t receiverMac[6];
 volatile bool receiverFound = false;
 bool peerAdded = false;
 
-ExtPacket extPkt;
-IntPacket intPkt;
+AccelPacket pkt;
 uint8_t batchCount = 0;
 uint16_t seq = 0;
 uint32_t lastMs = 0;
@@ -105,39 +103,17 @@ bool setupKX134(uint8_t addr) {
   return true;
 }
 
-bool setupISM330(uint8_t addr) {
-  uint8_t id;
-  if (!readRegs(addr, ISM_WHO_AM_I, &id, 1)) return false;
-  if (id != LSM6DSO_ID && id != ISM330DHCX_ID) {
-    Serial.printf("[sender] Chip at 0x%02X reports ID 0x%02X (expected 0x6C LSM6DSO or 0x6B ISM330DHCX)\n",
-                  addr, id);
-    return false;
-  }
-  internalChipName = (id == LSM6DSO_ID) ? "LSM6DSO" : "ISM330DHCX";
-  writeReg(addr, ISM_CTRL3_C, 0x01);  // software reset
-  delay(20);
-  writeReg(addr, ISM_CTRL3_C, 0x44);  // keep each reading's bytes together, auto-advance registers
-  writeReg(addr, ISM_CTRL1_XL, 0x84); // accel: 1660 readings/s, +/-16 g
-  writeReg(addr, ISM_CTRL2_G, 0x8C);  // gyro:  1660 readings/s, +/-2000 deg/s (LSM6DSO's maximum)
-  delay(50);
-  return true;
-}
-
 bool detectSensor() {
-  const uint8_t kxAddrs[]  = {0x1F, 0x1E};
-  const uint8_t ismAddrs[] = {0x6B, 0x6A};
+  const uint8_t kxAddrs[] = {0x1F, 0x1E};
   for (uint8_t a : kxAddrs) {
-    if (setupKX134(a)) { sensorType = PKT_EXT; sensorAddr = a; return true; }
-  }
-  for (uint8_t a : ismAddrs) {
-    if (setupISM330(a)) { sensorType = PKT_INT; sensorAddr = a; return true; }
+    if (setupKX134(a)) { sensorAddr = a; return true; }
   }
   return false;
 }
 
 // ---------------- ESP-NOW callbacks ----------------
 // Called when a beacon arrives from the receiver.
-void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
+void onReceive(RecvInfo info, const uint8_t* data, int len) {
   if (len != sizeof(BeaconPacket)) return;
   BeaconPacket b;
   memcpy(&b, data, sizeof(b));
@@ -163,13 +139,13 @@ void onReceive(const uint8_t* mac, const uint8_t* data, int len) {
   portEXIT_CRITICAL(&syncLock);
 
   if (!receiverFound) {
-    memcpy(receiverMac, mac, 6);
+    memcpy(receiverMac, senderMac(info), 6);
     receiverFound = true;
   }
   synced = true;
 }
 
-void onSent(const uint8_t* mac, esp_now_send_status_t status) {
+void onSent(SentInfo, esp_now_send_status_t status) {
   if (status != ESP_NOW_SEND_SUCCESS) sendFails++;
 }
 
@@ -189,11 +165,10 @@ void setup() {
   Wire.setClock(400000);  // fast I2C so each reading takes well under 1 ms
 
   while (!detectSensor()) {
-    Serial.println("[sender] No KX134 or LSM6DSO found - check wiring. Retrying...");
+    Serial.printf("[sender] %s: no KX134 found - check wiring. Retrying...\n", ROLE);
     delay(1000);
   }
-  Serial.printf("[sender] Found %s at 0x%02X\n",
-                sensorType == PKT_EXT ? "KX134 (EXTERNAL)" : internalChipName, sensorAddr);
+  Serial.printf("[sender] %s: found KX134 at 0x%02X, range +/-64 g\n", ROLE, sensorAddr);
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -208,42 +183,25 @@ void setup() {
   esp_now_register_recv_cb(onReceive);
   esp_now_register_send_cb(onSent);
 
-  extPkt.h = {PACKET_MAGIC, PKT_EXT, EXT_PER_PACKET, 0};
-  intPkt.h = {PACKET_MAGIC, PKT_INT, INT_PER_PACKET, 0};
+  pkt.h = {PACKET_MAGIC, SENSOR_TYPE, SAMPLES_PER_PACKET, 0};
   Serial.println("[sender] Waiting for receiver...");
 }
 
 // ---------------- Main loop ----------------
 void sendBatch() {
-  esp_err_t r;
-  if (sensorType == PKT_EXT) {
-    extPkt.h.seq = seq++;
-    r = esp_now_send(receiverMac, (uint8_t*)&extPkt, sizeof(extPkt));
-  } else {
-    intPkt.h.seq = seq++;
-    r = esp_now_send(receiverMac, (uint8_t*)&intPkt, sizeof(intPkt));
-  }
+  pkt.h.seq = seq++;
+  esp_err_t r = esp_now_send(receiverMac, (uint8_t*)&pkt, sizeof(pkt));
   if (r == ESP_OK) packetsSent++; else sendFails++;
   batchCount = 0;
 }
 
 void takeSample(uint32_t ms) {
-  if (sensorType == PKT_EXT) {
-    uint8_t b[6];
-    if (!readRegs(sensorAddr, KX_XOUT_L, b, 6)) { i2cErrors++; return; }
-    ExtSample& s = extPkt.s[batchCount];
-    s.ms = ms;
-    s.ax = toInt16(b); s.ay = toInt16(b + 2); s.az = toInt16(b + 4);
-    if (++batchCount >= EXT_PER_PACKET) sendBatch();
-  } else {
-    uint8_t b[12];
-    if (!readRegs(sensorAddr, ISM_OUTX_L_G, b, 12)) { i2cErrors++; return; }
-    IntSample& s = intPkt.s[batchCount];
-    s.ms = ms;
-    s.gx = toInt16(b);     s.gy = toInt16(b + 2); s.gz = toInt16(b + 4);
-    s.ax = toInt16(b + 6); s.ay = toInt16(b + 8); s.az = toInt16(b + 10);
-    if (++batchCount >= INT_PER_PACKET) sendBatch();
-  }
+  uint8_t b[6];
+  if (!readRegs(sensorAddr, KX_XOUT_L, b, 6)) { i2cErrors++; return; }
+  AccelSample& s = pkt.s[batchCount];
+  s.ms = ms;
+  s.ax = toInt16(b); s.ay = toInt16(b + 2); s.az = toInt16(b + 4);
+  if (++batchCount >= SAMPLES_PER_PACKET) sendBatch();
 }
 
 void printStatus() {
@@ -251,7 +209,7 @@ void printStatus() {
   if (millis() - lastPrint < 2000) return;
   lastPrint = millis();
   Serial.printf("[sender] %s | receiver: %s | packets sent: %lu | send fails: %lu | I2C errors: %lu | chip %.0f C\n",
-                sensorType == PKT_EXT ? "KX134 external" : internalChipName,
+                ROLE,
                 peerAdded ? "connected" : "searching",
                 (unsigned long)packetsSent, (unsigned long)sendFails, (unsigned long)i2cErrors,
                 temperatureRead());
