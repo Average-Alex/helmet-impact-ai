@@ -66,6 +66,38 @@ analysis/results_200g/    results from the new drops
 analysis/results/         results from the first 115 drops
 ```
 
+## Results
+
+301 drops onto a yoga mat: 4 heights (15, 30, 45, 60 cm) x 5 zones (front, left, right, rear, top), about 15 each.
+299 were usable (no clipping, no data gap at the impact). Scores use 5-fold cross-validation repeated 10 times,
+so every drop is predicted by a model that never saw it.
+
+| Predicting head g-force | Error (RMSE) | R² | Hits of 60 g or more: sorted correctly | Hard hits missed |
+|---|---|---|---|---|
+| Trusting the shell reading | 49 g | 0.42 | 85% | 41 |
+| Linear (peak only) | 40 g | 0.61 | 88% | 17 |
+| Ridge regression | 33 g | 0.73 | 90% | 9 |
+| **Random forest** | **30 g** | **0.77** | **89%** | **15** |
+
+60 g is an example cutoff for these tests, not a medical limit.
+
+![Predicted and actual head g-force](analysis/results_200g/charts/2_predicted_vs_actual_head_g.png)
+
+Every drop's actual and predicted value: `analysis/results_200g/predictions_head_g.csv`.
+
+## Limitations
+
+- This is a prototype. It does not detect concussions and has not been tested on people.
+- One helmet, one surface, one homemade headform. Other helmets could give different results.
+- The head often read higher than the shell, in very short spikes. Something hard was probably knocking inside the
+  helmet, so this data does not show how much the helmet reduces an impact.
+- The model separates hard hits from soft ones well, but not two drops from the same height and zone.
+- Both sensors moved after the only calibration. The outside sensor was turned 180° early in the 60 cm drops, which gravity
+  readings confirmed. The model uses only the size of each hit, so the turn does not affect it, but the left/right and
+  up/down signs in the drop files are not reliable. Head g values may be somewhat off because of the calibration.
+- The ADXL375 has no gyroscope, so head rotation is not measured in this dataset. It reads in 0.049 g steps and is
+  noisier than the first sensors, so gentle hits are measured less precisely.
+
 ## First dataset (±16 g inside sensor)
 
 3 heights (4, 7, 10 cm) × 5 zones (front, left, right, rear, top) × 7 trials, hand-released onto a
@@ -79,10 +111,4 @@ yoga mat. 115 drops recorded, 106 clean (no clipping, no data gap at the impact)
 | Head g-force | Random forest | 1.9 g | 0.63 |
 | Head rotation | Ridge regression | 45 °/s | 0.74 |
 
-## Limitations
-
-- First dataset: the inside sensor's ±16 g limit kept drops to 10 cm or less; the hardest 10 cm hits clipped and were excluded.
-- New setup: the ADXL375 has no gyroscope, so head rotation can't be measured or predicted from new drops.
-- The ADXL375 reads in 0.049 g steps and is noisier than the first sensors, so very gentle hits are measured less precisely.
-- Drops were hand-released and partly guided, not true free falls, so impact speed varied between trials.
-- One helmet, one surface, homemade headform.
+The inside sensor's ±16 g limit kept these drops to 10 cm or less. They were partly guided by hand, not true free falls.
