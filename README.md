@@ -6,6 +6,40 @@ Two ESP32-C3 boards measure the same impact on the helmet shell and on a weighte
 a third board receives both wirelessly, and a machine-learning model learns to predict the
 head's peak g-force from the shell's waveform alone.
 
+## Start here: all the code
+
+This repository holds the whole project: the sensor code and the AI code.
+
+```
+outside sensor ─┐
+                ├─ wireless ─> receiver board ─ USB ─> recorder ─> drop files ─> AI training ─> predicted head g
+inside sensor  ─┘
+```
+
+**1. Sensor code** (C++, runs on the three ESP32-C3 boards)
+
+| File | What it does | Key parts |
+|---|---|---|
+| [src/sender.cpp](src/sender.cpp) | Reads the ±200 g sensor and sends the readings wirelessly | [sensor setup](src/sender.cpp#L93), [taking a sample](src/sender.cpp#L201), [sending](src/sender.cpp#L194) |
+| [src/receiver.cpp](src/receiver.cpp) | Keeps both boards on the same clock, passes the readings to the computer | [clock beacon](src/receiver.cpp#L57), [handling a packet](src/receiver.cpp#L78) |
+| [include/packets.h](include/packets.h) | The message format the boards share | |
+
+**2. Recording code** (Python, runs on the computer)
+
+| File | What it does | Key parts |
+|---|---|---|
+| [logger/helmet_logger.py](logger/helmet_logger.py) | Detects each drop, checks it and saves it | [building a drop](logger/helmet_logger.py#L386), [quality checks](logger/helmet_logger.py#L446) |
+| [logger/calibration.py](logger/calibration.py) | Corrects both sensors using gravity | [solving the calibration](logger/calibration.py#L81) |
+
+**3. AI code** (Python, scikit-learn)
+
+| File | What it does | Key parts |
+|---|---|---|
+| [analysis/phase2_ml.py](analysis/phase2_ml.py) | Turns each outside waveform into features, trains the models and tests them | [features](analysis/phase2_ml.py#L92), [models](analysis/phase2_ml.py#L186), [testing](analysis/phase2_ml.py#L201) |
+
+The [drop data](data/200g), [charts](analysis/results_200g/charts) and [trained model](analysis/results_200g/models) are here too.
+[helmet.py](helmet.py) is the menu that runs everything.
+
 ## Hardware
 
 | Board | Program | Sensor | Range |
