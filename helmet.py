@@ -17,7 +17,7 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent
 LOGGER = PROJECT / "logger" / "helmet_logger.py"
 TRAINER = PROJECT / "analysis" / "phase2_ml.py"
-RESULTS = PROJECT / "analysis" / "results_64g"
+RESULTS = PROJECT / "analysis" / "results_200g"
 
 if os.name == "nt":
     os.system("")  # turns on colours in the Windows terminal
@@ -58,7 +58,7 @@ def train():
     if not have("numpy", "pandas", "sklearn", "matplotlib", "joblib"):
         return
     print("\n  Train on which drops?")
-    print("  1 = new drops, both sensors 64 g   (Enter)")
+    print("  1 = new drops, both sensors 200 g   (Enter)")
     print("  2 = new drops + the first 115 drops")
     choice = input("> ").strip()
     if choice in ("", "1", "2"):

@@ -58,15 +58,13 @@ def summarize_pose(ext, intd):
     ext_mag = [math.sqrt(x * x + y * y + z * z) for x, y, z in e]
     int_mag = [math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) for v in i]
 
-    # The KX134 jitters about +/-0.045 g even when perfectly still (normal for a 64 g sensor).
-    # Averaging each 50 ms block cancels that random jitter, while a real wobble still shows.
+    # The ADXL375 jitters by a few tenths of a g even when perfectly still (normal for a 200 g sensor).
+    # Averaging each 50 ms block cancels most of that, while a real wobble still shows.
     def block_means(values, size=50):
         return [mean(values[n:n + size]) for n in range(0, len(values) - size + 1, size)]
 
-    if std(block_means(ext_mag)) > 0.02 or std(block_means(int_mag)) > 0.02:
+    if std(block_means(ext_mag)) > 0.06 or std(block_means(int_mag)) > 0.06:
         return None, "The helmet moved. Prop it up so it can't wobble, then try again."
-    if not (0.85 < mean(ext_mag) < 1.15 and 0.85 < mean(int_mag) < 1.15):
-        return None, "Readings don't look like 1 g of gravity. Is the helmet sitting still on something solid?"
     means = {
         "ext": [mean([v[k] for v in e]) for k in range(3)],
         "int": [mean([v[k] for v in i]) for k in range(3)],
@@ -117,6 +115,14 @@ def solve_sensor(pose_means, sensor):
         if _det3(rows) < 0:
             cal["problems"].append("the axes come out mirror-image - left and right (or front and back) "
                                    "positions were probably swapped")
+
+    # Once corrected, every position should read 1 g. (Raw readings can be well off before that.)
+    if not cal["problems"]:
+        worst = max((math.sqrt(sum(v * v for v in accel_to_helmet(pm[sensor], cal)))
+                     for pm in pose_means.values()), key=lambda g: abs(g - 1))
+        if abs(worst - 1) > 0.15:
+            cal["problems"].append(f"one position reads {worst:.2f} g after correction (should be 1 g) - "
+                                   "the helmet probably wasn't square to the floor")
 
     cal["axis_map"] = {
         h: f"{'+' if cal['sign'][k] > 0 else '-'}{SENSOR_AXES[cal['index'][k]]}"

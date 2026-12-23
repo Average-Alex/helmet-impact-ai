@@ -10,8 +10,8 @@ head's peak g-force from the shell's waveform alone.
 
 | Board | Program | Sensor | Range |
 |---|---|---|---|
-| ESP32-C3 SuperMini | `sender_outside` | SparkFun KX134 (outside, on the shell) | ±64 g |
-| ESP32-C3 SuperMini | `sender_inside` | SparkFun KX134 (inside, on the headform) | ±64 g |
+| ESP32-C3 SuperMini | `sender_outside` | ADXL375 (outside, on the shell) | ±200 g |
+| ESP32-C3 SuperMini | `sender_inside` | ADXL375 (inside, on the headform) | ±200 g |
 | ESP32-C3 SuperMini | `receiver` | none - plugged into the laptop | - |
 
 Sensor wiring (Qwiic): red → 3V3, black → GND, blue (SDA) → GPIO 8, yellow (SCL) → GPIO 9.
@@ -43,7 +43,7 @@ python logger/helmet_logger.py --check       # live sensor readings
 python logger/helmet_logger.py --calibrate
 python logger/helmet_logger.py --progress
 
-python analysis/phase2_ml.py                 # train on the new 64 g drops
+python analysis/phase2_ml.py                 # train on the new 200 g drops
 python analysis/phase2_ml.py --data all      # new drops + the first 115
 python analysis/phase2_ml.py --data old      # reproduce the results below
 ```
@@ -60,9 +60,9 @@ include/packets.h         shared packet format and unit conversion
 logger/helmet_logger.py   impact-triggered drop recorder (calibration, clipping and data-gap checks)
 logger/calibration.py     6-position calibration + automatic sensor-axis detection
 analysis/phase2_ml.py     features, models, cross-validation and poster charts
-data/64g/                 new drops, drop log and calibrations (both sensors ±64 g)
+data/200g/                new drops, drop log and calibrations (both sensors ±200 g)
 data/drops/, drop_log.csv the first 115 drops (inside sensor: LSM6DSO, ±16 g + gyroscope)
-analysis/results_64g/     results from the new drops
+analysis/results_200g/    results from the new drops
 analysis/results/         results from the first 115 drops
 ```
 
@@ -82,6 +82,7 @@ yoga mat. 115 drops recorded, 106 clean (no clipping, no data gap at the impact)
 ## Limitations
 
 - First dataset: the inside sensor's ±16 g limit kept drops to 10 cm or less; the hardest 10 cm hits clipped and were excluded.
-- New setup: the KX134 has no gyroscope, so head rotation can't be measured or predicted from new drops.
+- New setup: the ADXL375 has no gyroscope, so head rotation can't be measured or predicted from new drops.
+- The ADXL375 reads in 0.049 g steps and is noisier than the first sensors, so very gentle hits are measured less precisely.
 - Drops were hand-released and partly guided, not true free falls, so impact speed varied between trials.
 - One helmet, one surface, homemade headform.

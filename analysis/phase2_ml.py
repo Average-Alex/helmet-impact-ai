@@ -3,7 +3,7 @@ Phase 2 - Helmet Impact ML
 ==========================
 Can the sensor on the OUTSIDE of the helmet tell us what the HEAD inside felt?
 
-    python analysis/phase2_ml.py                  # the new drops (both sensors 64 g)
+    python analysis/phase2_ml.py                  # the new drops (both sensors 200 g)
     python analysis/phase2_ml.py --data old       # the first 115 drops (16 g inside sensor + gyroscope)
     python analysis/phase2_ml.py --data all       # both together
     python analysis/phase2_ml.py --threshold 20   # change the "check this player" g level
@@ -16,7 +16,7 @@ What it does, step by step:
         b) peak rotation speed (deg/s) - old drops only, the new inside sensor has no gyroscope
   4. Tests every model fairly with K-fold cross-validation (each drop is predicted by a
      model that never saw it), and compares against simply trusting the external reading.
-  5. Saves poster charts, tables and the trained models in analysis/results_64g/
+  5. Saves poster charts, tables and the trained models in analysis/results_200g/
      (old drops: analysis/results/, both: analysis/results_all/).
 
 Only drops without clipping or data gaps at the impact are used (see "Which drops are used").
@@ -43,10 +43,10 @@ from sklearn.preprocessing import StandardScaler
 warnings.filterwarnings("ignore", category=UserWarning)
 
 PROJECT = Path(__file__).resolve().parent.parent
-OLD, NEW = PROJECT / "data", PROJECT / "data" / "64g"
+OLD, NEW = PROJECT / "data", PROJECT / "data" / "200g"
 # --data choice -> (folders holding drop_log.csv and drops/, where results go)
 DATASETS = {
-    "new": ([NEW], PROJECT / "analysis" / "results_64g"),
+    "new": ([NEW], PROJECT / "analysis" / "results_200g"),
     "old": ([OLD], PROJECT / "analysis" / "results"),
     "all": ([OLD, NEW], PROJECT / "analysis" / "results_all"),
 }
@@ -419,7 +419,7 @@ def main():
     global OUT, CHARTS
     parser = argparse.ArgumentParser(description="Train and test the head-impact models.")
     parser.add_argument("--data", choices=list(DATASETS), default="new",
-                        help="which drops to use: new = 64 g sensors (default), old = first 115 drops, all = both")
+                        help="which drops to use: new = 200 g sensors (default), old = first 115 drops, all = both")
     parser.add_argument("--threshold", type=float, default=SIDELINE_THRESHOLD_G,
                         help=f"head g that counts as a hard hit in the sideline check (default {SIDELINE_THRESHOLD_G:g})")
     args = parser.parse_args()

@@ -16,9 +16,9 @@ Recording is automatic: press Enter to ARM, take your time, drop. The logger wai
 impact and keeps 0.5 s before it and 1.5 s after it.
 
 Where things are saved (inside the project folder):
-    data/64g/drops/20cm_front_trial01.csv <- every sample from one drop (calibrated, helmet directions)
-    data/64g/drop_log.csv                 <- one line per drop: setup, peaks, warnings, notes
-    data/64g/calibrations/cal_<date>.json <- each calibration (which one a drop used is in the log)
+    data/200g/drops/20cm_front_trial01.csv <- every sample from one drop (calibrated, helmet directions)
+    data/200g/drop_log.csv                 <- one line per drop: setup, peaks, warnings, notes
+    data/200g/calibrations/cal_<date>.json <- each calibration (which one a drop used is in the log)
 The first 115 drops, made with the old 16 g inside sensor, are untouched in data/.
 
 Columns in a drop file (all calibrated, in HELMET directions, not sensor directions):
@@ -83,9 +83,9 @@ def beep(*notes):
 BAUD = 115200
 ESPRESSIF_USB_VID = 0x303A
 
-# Both sensors are KX134s set to +/-64 g by the firmware.
-RANGE_G = 64.0
-WARN_FRACTION = 0.97     # warn at 97% of the range: 62.1 g
+# Both sensors are ADXL375s, which always measure +/-200 g.
+RANGE_G = 200.0
+WARN_FRACTION = 0.97     # warn at 97% of the range: 194 g
 
 ZONES = ["front", "left", "right", "rear", "top"]
 TARGET_PER_COMBO = 15    # good drops wanted for each height + zone (or use --target)
@@ -100,7 +100,7 @@ IMPACT_CHECK_BEFORE_MS = 30   # no data may be missing from 30 ms before the tri
 IMPACT_CHECK_AFTER_MS = 50    # ...to 50 ms after it
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-DATA_DIR = PROJECT_DIR / "data" / "64g"
+DATA_DIR = PROJECT_DIR / "data" / "200g"
 DROPS_DIR = DATA_DIR / "drops"
 CAL_DIR = DATA_DIR / "calibrations"
 LOG_FILE = DATA_DIR / "drop_log.csv"
@@ -177,6 +177,7 @@ class ReceiverLink:
         # Impact-triggered recording
         self.armed = False
         self.trigger_g = 3.0
+        self.cal = None          # used to spot impacts; saved samples stay raw until build_drop
         self.trigger_ms = None
         self.ext_buf = deque()
         self.int_buf = deque()
@@ -210,7 +211,7 @@ class ReceiverLink:
                     if self.recording:
                         (self.ext if outside else self.int)[ms] = v
                     if self.armed:
-                        self._buffer(self.ext_buf if outside else self.int_buf, ms, v)
+                        self._buffer("ext" if outside else "int", ms, v)
                     self._clip_check("OUTSIDE" if outside else "INSIDE", max(abs(a) for a in v))
             elif parts[0] == "#CONFLICT" and len(parts) == 3:
                 self.conflict = (int(parts[1]), int(parts[2]))
@@ -243,13 +244,15 @@ class ReceiverLink:
         return self.stop_recording()
 
     # ---- impact-triggered recording ----
-    def _buffer(self, buf, ms, v):
+    def _buffer(self, sensor, ms, v):
+        buf = self.ext_buf if sensor == "ext" else self.int_buf
         buf.append((ms, v))
         if self.trigger_ms is None:
             # Not triggered yet: keep only the last PRE_IMPACT_MS, and watch for an impact.
             while buf and buf[0][0] < ms - PRE_IMPACT_MS - 100:
                 buf.popleft()
-            mag = math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2)
+            # Raw readings can be several g off zero, so correct them before judging.
+            mag = magnitude(calibration.accel_to_helmet(v, self.cal[sensor]) if self.cal else v)
             if abs(mag - 1.0) >= self.trigger_g:   # at rest = 1 g; free fall = 0 g; impact = big
                 self.trigger_ms = ms
 
@@ -618,7 +621,9 @@ def ask_tilt(current=None):
 def check_sensors(rx):
     """Live readings, so you can see both sensors work and which one is which."""
     heading("Sensor check")
-    print("  Sitting still, both should read about 1 g.")
+    cal, _ = calibration.load_latest(CAL_DIR)
+    print("  Sitting still, both should read about 1 g." if cal else
+          f"  {YELLOW}Not calibrated yet, so these can be a few g off. That's normal.{RESET}")
     print(f"  {BOLD}Tap the SHELL:{RESET} the OUTSIDE peak should jump the most. If INSIDE jumps instead,")
     print("  the two boards are swapped - upload the programs again (python helmet.py, option 6).")
     print(f"  {DIM}Press any key to stop.{RESET}\n" if msvcrt else f"  {DIM}Press Ctrl+C to stop.{RESET}\n")
@@ -628,9 +633,10 @@ def check_sensors(rx):
         while rx.alive and not key_pressed():
             ext, intd = rx.capture(0.5)
             text = "   "
-            for name, data in [("OUTSIDE", ext), ("INSIDE", intd)]:
-                mags = [magnitude(v) for v in data.values()]
-                text += (f"{name}: now {mags[-1]:5.2f} g, peak {max(mags):5.1f} g      " if mags
+            for name, key, data in [("OUTSIDE", "ext", ext), ("INSIDE", "int", intd)]:
+                values = [calibration.accel_to_helmet(v, cal[key]) if cal else v for v in data.values()]
+                mags = [magnitude(v) for v in values]
+                text += (f"{name}: now {magnitude(map(calibration.mean, zip(*values))):5.2f} g, peak {max(mags):5.1f} g      " if mags
                          else f"{RED}{name}: NO DATA{RESET}      ")
             print("\r\033[K" + text, end="", flush=True)
     except KeyboardInterrupt:
@@ -704,6 +710,13 @@ def record_one(rx, setup, trial, cal, cal_path, args):
     return True
 
 
+def wobble(data):
+    """How much the g reading varies, using 10 ms averages so sensor noise doesn't count."""
+    mags = [magnitude(v) for v in data.values()]
+    means = [calibration.mean(mags[n:n + 10]) for n in range(0, len(mags) - 9, 10)]
+    return max(means) - min(means)
+
+
 def wait_until_held(rx, need_move, on_key):
     """Wait until the helmet has been picked up (if need_move) and is then held still, so that
     handling it isn't mistaken for a hit. Returns False if on_key() says to stop."""
@@ -719,7 +732,7 @@ def wait_until_held(rx, need_move, on_key):
             if len(ext) < 50 or len(intd) < 50:
                 still = 0
                 continue
-            spread = max(max(m) - min(m) for m in ([magnitude(v) for v in d.values()] for d in (ext, intd)))
+            spread = max(wobble(d) for d in (ext, intd))
             if spread > STILL_SPREAD_G:
                 moved, still = True, 0
                 continue
@@ -810,6 +823,7 @@ def record_hands_free(rx, setup, cal, cal_path, args):
 
 def record_drops(rx, args):
     cal, cal_path = choose_calibration(rx)
+    rx.cal = cal
     setup = ask_setup()
     print_progress(args.target, (setup["height"], setup["zone"]))
 
@@ -857,6 +871,7 @@ def record_drops(rx, args):
             new_cal, new_path = run_calibration(rx)
             if new_cal:
                 cal, cal_path = new_cal, new_path
+                rx.cal = cal
         else:
             print(f"  {YELLOW}'{cmd}' isn't one of the options.{RESET}")
     print(f"\nYour drops are in {DROPS_DIR}")

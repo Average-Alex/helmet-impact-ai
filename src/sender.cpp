@@ -1,6 +1,6 @@
 // sender.cpp - runs on BOTH sensor boards.
 //
-// Both boards carry the same sensor (KX134, +/-64 g), so a board can't tell by itself
+// Both boards carry the same sensor (ADXL375, +/-200 g), so a board can't tell by itself
 // whether it is on the shell or on the head. The program you upload decides:
 //   pio run -e sender_outside -t upload   -> the board on the SHELL
 //   pio run -e sender_inside  -t upload   -> the board on the HEADFORM
@@ -12,6 +12,7 @@
 //   Qwiic black  -> GND
 //   Qwiic blue   -> GPIO 8 (SDA)
 //   Qwiic yellow -> GPIO 9 (SCL)
+// If the sensor board has no Qwiic plug, also connect CS -> 3V3 and SDO -> GND.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -25,12 +26,13 @@ const int SDA_PIN = 8;
 const int SCL_PIN = 9;
 
 // ---------------- Sensor registers (from the datasheets) ----------------
-// KX134
-const uint8_t KX_WHO_AM_I       = 0x13;
-const uint8_t KX_WHO_AM_I_VALUE = 0x46;
-const uint8_t KX_XOUT_L         = 0x08;  // 6 bytes: X, Y, Z (low byte first)
-const uint8_t KX_CNTL1          = 0x1B;
-const uint8_t KX_ODCNTL         = 0x21;
+// ADXL375
+const uint8_t ADXL_DEVID       = 0x00;
+const uint8_t ADXL_DEVID_VALUE = 0xE5;
+const uint8_t ADXL_BW_RATE     = 0x2C;
+const uint8_t ADXL_POWER_CTL   = 0x2D;
+const uint8_t ADXL_DATA_FORMAT = 0x31;
+const uint8_t ADXL_DATAX0      = 0x32;  // 6 bytes: X, Y, Z (low byte first)
 
 // ---------------- State ----------------
 // Which board this is - set by the build_flags in platformio.ini.
@@ -88,25 +90,26 @@ int16_t toInt16(const uint8_t* b) {  // low byte first
 }
 
 // ---------------- Sensor setup ----------------
-bool setupKX134(uint8_t addr) {
+bool setupADXL375(uint8_t addr) {
   uint8_t id;
-  if (!readRegs(addr, KX_WHO_AM_I, &id, 1)) return false;
-  if (id != KX_WHO_AM_I_VALUE) {
-    Serial.printf("[sender] Chip at 0x%02X reports ID 0x%02X (KX134 should be 0x%02X)\n",
-                  addr, id, KX_WHO_AM_I_VALUE);
+  if (!readRegs(addr, ADXL_DEVID, &id, 1)) return false;
+  if (id != ADXL_DEVID_VALUE) {
+    Serial.printf("[sender] Chip at 0x%02X reports ID 0x%02X (ADXL375 should be 0x%02X)\n",
+                  addr, id, ADXL_DEVID_VALUE);
     return false;
   }
-  writeReg(addr, KX_CNTL1, 0x00);   // standby so settings can be changed
-  writeReg(addr, KX_ODCNTL, 0x4B);  // 1600 readings/s, filter at 800 Hz (keeps sharp peaks)
-  writeReg(addr, KX_CNTL1, 0xD8);   // run, high-resolution, +/-64 g range
+  bool ok = writeReg(addr, ADXL_POWER_CTL, 0x00)     // standby so settings can be changed
+         && writeReg(addr, ADXL_BW_RATE, 0x0D)       // 800 readings/s, the most it supports over I2C
+         && writeReg(addr, ADXL_DATA_FORMAT, 0x0B)   // the setting the ADXL375 requires
+         && writeReg(addr, ADXL_POWER_CTL, 0x08);    // start measuring
   delay(50);
-  return true;
+  return ok;
 }
 
 bool detectSensor() {
-  const uint8_t kxAddrs[] = {0x1F, 0x1E};
-  for (uint8_t a : kxAddrs) {
-    if (setupKX134(a)) { sensorAddr = a; return true; }
+  const uint8_t addrs[] = {0x53, 0x1D};
+  for (uint8_t a : addrs) {
+    if (setupADXL375(a)) { sensorAddr = a; return true; }
   }
   return false;
 }
@@ -165,10 +168,10 @@ void setup() {
   Wire.setClock(400000);  // fast I2C so each reading takes well under 1 ms
 
   while (!detectSensor()) {
-    Serial.printf("[sender] %s: no KX134 found - check wiring. Retrying...\n", ROLE);
+    Serial.printf("[sender] %s: no ADXL375 found - check wiring. Retrying...\n", ROLE);
     delay(1000);
   }
-  Serial.printf("[sender] %s: found KX134 at 0x%02X, range +/-64 g\n", ROLE, sensorAddr);
+  Serial.printf("[sender] %s: found ADXL375 at 0x%02X, range +/-200 g\n", ROLE, sensorAddr);
 
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -197,7 +200,7 @@ void sendBatch() {
 
 void takeSample(uint32_t ms) {
   uint8_t b[6];
-  if (!readRegs(sensorAddr, KX_XOUT_L, b, 6)) { i2cErrors++; return; }
+  if (!readRegs(sensorAddr, ADXL_DATAX0, b, 6)) { i2cErrors++; return; }
   AccelSample& s = pkt.s[batchCount];
   s.ms = ms;
   s.ax = toInt16(b); s.ay = toInt16(b + 2); s.az = toInt16(b + 4);

@@ -23,8 +23,10 @@ typedef const uint8_t* SentInfo;
 // All boards must use the same Wi-Fi channel.
 const uint8_t WIFI_CHANNEL = 1;
 
-// Every packet starts with this number, so stray Wi-Fi traffic is ignored.
-const uint16_t PACKET_MAGIC = 0x4D48;
+// Every packet starts with this number, so stray Wi-Fi traffic is ignored. It was changed when the
+// sensors became ADXL375s: a board still running the KX134 program is ignored instead of being
+// converted to g with the wrong scale. Change it again if the sensors ever change.
+const uint16_t PACKET_MAGIC = 0x4D49;
 
 // What kind of packet it is.
 enum PacketType : uint8_t {
@@ -46,7 +48,7 @@ struct __attribute__((packed)) BeaconPacket {
   int64_t receiverTimeUs;
 };
 
-// One reading from a KX134: time + raw X/Y/Z acceleration. Both helmet boards send these;
+// One reading from an ADXL375: time + raw X/Y/Z acceleration. Both helmet boards send these;
 // the packet type (PKT_EXT or PKT_INT) says which board it came from.
 struct __attribute__((packed)) AccelSample {
   uint32_t ms;              // receiver time in milliseconds
@@ -61,5 +63,5 @@ struct __attribute__((packed)) AccelPacket {
   AccelSample s[SAMPLES_PER_PACKET];
 };
 
-// Conversion from raw counts to g (from the datasheet).
-const float G_PER_COUNT = 64.0f / 32768.0f;  // KX134 at +/-64 g -> 512 counts per g
+// Conversion from raw counts to g.
+const float G_PER_COUNT = 0.049f;  // ADXL375 (fixed +/-200 g range) -> 49 mg per count
